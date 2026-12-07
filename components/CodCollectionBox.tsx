@@ -18,6 +18,8 @@ export type CodCollection = {
   qr_image_url?: string | null;
   qr_close_by?: string | null;
   collected_at?: string | null;
+  /** false = UPI QR is switched off on the server (COD_QR_ENABLED); only cash is offered. */
+  qr_available?: boolean;
 };
 
 export const isCodSettled = (c?: CodCollection | null) => c?.status === "paid_upi" || c?.status === "cash_collected";
@@ -57,6 +59,9 @@ export default function CodCollectionBox({
   // Prefer the server's figure for what is owed; `amount` (the order's
   // amount_to_collect) is the fallback for older backends that don't send it.
   const due = collection.amount_due ?? amount;
+  // The server says whether UPI QR works (Razorpay QR Codes switched on); a backend from before the
+  // flag sends nothing, which keeps the old behaviour (B13, near-and-now docs/bug-register-2026-12.md).
+  const qrAvailable = collection.qr_available !== false;
 
   const showingQr = collection.status === "awaiting" && !!collection.qr_image_url;
   const closeByMs = collection.qr_close_by ? Date.parse(collection.qr_close_by) : 0;
@@ -201,14 +206,16 @@ export default function CodCollectionBox({
       ) : (
         <>
           <Text style={styles.body}>
-            {expired
-              ? "The QR expired. Show a new one, or take cash."
-              : imageFailed
-                ? "The QR didn't load. Try again, or take cash."
-                : "Customer pays by UPI QR (straight to Near & Now) or in cash."}
+            {!qrAvailable
+              ? "Collect the amount in cash."
+              : expired
+                ? "The QR expired. Show a new one, or take cash."
+                : imageFailed
+                  ? "The QR didn't load. Try again, or take cash."
+                  : "Customer pays by UPI QR (straight to Near & Now) or in cash."}
           </Text>
           <View style={styles.actions}>
-            {qrButton(expired || imageFailed ? "New QR" : "Show UPI QR")}
+            {qrAvailable ? qrButton(expired || imageFailed ? "New QR" : "Show UPI QR") : null}
             {cashButton("Took cash")}
           </View>
         </>
