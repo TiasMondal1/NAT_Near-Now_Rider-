@@ -474,15 +474,16 @@ export default function HomeScreen() {
     [applyActiveStatus]
   );
 
-  // Poll while account is anything other than active — covers both
-  // pending_verification -> active (new signup approved) and
-  // suspended/offboarded -> active (reinstated by admin). Previously only
-  // ran for pending_verification, so a suspended rider reinstated while the
-  // app stayed open never found out short of force-quitting and relaunching.
-  // Stops once active — the realtime subscription in the next effect stays
-  // open and covers status/approval changes from then on at no polling cost.
+  // Poll the account status: every 10 s while it is anything other than active
+  // (pending_verification -> active when approved, suspended/offboarded ->
+  // active when reinstated), and every 60 s while active, so a suspension
+  // reaches an app that stays open. The realtime channel in the next effect
+  // never fires: delivery_partners is not in the realtime publication, and
+  // adding it would stream every location ping (each one writes last_seen).
+  // It used to be trusted alone once active, so a suspended rider's app kept
+  // showing them active until restarted (B8, near-and-now docs/bug-register-2026-12.md).
   useEffect(() => {
-    if (!driverStatus || driverStatus === "active" || !token) {
+    if (!driverStatus || !token) {
       if (statusPollRef.current) { clearInterval(statusPollRef.current); statusPollRef.current = null; }
       return;
     }
@@ -496,7 +497,7 @@ export default function HomeScreen() {
       } catch {}
     };
 
-    statusPollRef.current = setInterval(checkVerification, 10000);
+    statusPollRef.current = setInterval(checkVerification, driverStatus === "active" ? 60_000 : 10_000);
     return () => {
       if (statusPollRef.current) { clearInterval(statusPollRef.current); statusPollRef.current = null; }
     };

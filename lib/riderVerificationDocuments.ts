@@ -120,6 +120,10 @@ export async function saveVerificationDocument(
       await handleUnauthorized();
       return { ok: false, error: "Session expired. Please log in again." };
     }
+    // Vercel answers 413 (not JSON) for a body over 4.5 MB, before the API sees it (R1).
+    if (res.status === 413) {
+      return { ok: false, error: "This file is too large. Choose one under 4 MB." };
+    }
     const json = await res.json().catch(() => null);
     if (!res.ok || !json?.success) {
       return { ok: false, error: json?.error || "Failed to save document" };

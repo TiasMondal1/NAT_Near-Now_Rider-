@@ -501,8 +501,10 @@ export default function DeliveryScreen() {
             await apiFetch(`/delivery-partner/orders/${orderId}/delivered`, { method: "POST" }, token);
             Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
             await loadSequence(token);
-          } catch {
-            Alert.alert("Error", "Failed to update order status.");
+          } catch (err: any) {
+            // The server says why ("Order must be picked up before…", "Delivery OTP has not been verified…");
+            // a fixed message left riders guessing (R3, near-and-now docs/bug-register-2026-12.md).
+            Alert.alert("Couldn't mark delivered", err?.error || err?.message || "Failed to update order status.");
           } finally {
             deliveringRef.current = false;
             setDelivering(false);

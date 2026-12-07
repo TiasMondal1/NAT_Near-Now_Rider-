@@ -55,8 +55,10 @@ const DOCUMENT_SECTIONS = [
   { key: "vehicle_photo_rear", label: "Vehicle Photo (Rear)", icon: "motorbike" as const, placeholder: "", hasNumber: false },
 ] as const;
 
-const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
-const FORMATS_DISCLAIMER = "Accepted formats: JPG, PNG, WEBP, PDF · Max size 5MB";
+// 4 MB: documents go to the API as a multipart POST, and Vercel refuses a body over 4.5 MB before the API
+// sees it, so a 4.5-5 MB file failed with only "Failed to save document" (R1, near-and-now docs/bug-register-2026-12.md).
+const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB
+const FORMATS_DISCLAIMER = "Accepted formats: JPG, PNG, WEBP, PDF · Max size 4MB";
 
 type DocKey = RequiredDocKey;
 type DocsState = Record<DocKey, VerificationDocument | null>;
