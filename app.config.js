@@ -97,7 +97,7 @@ module.exports = () => {
         // "remote" + autoIncrement in eas.json) — EAS ignores this value. It
         // only applies to LOCAL `npm run build:apk` / `build:aab` artifacts;
         // override with ANDROID_VERSION_CODE when cutting one of those.
-        versionCode: Number(process.env.ANDROID_VERSION_CODE) || 10,
+        versionCode: Number(process.env.ANDROID_VERSION_CODE) || 11,
         config: {
           googleMaps: {
             apiKey: googleMapsApiKey,
