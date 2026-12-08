@@ -1,8 +1,14 @@
 import { useEffect } from "react";
 import type { MutableRefObject } from "react";
 
-/** Active-order poll cadence while the rider is online / deliberately offline. */
+/**
+ * Active-order poll cadence: online with an order (catches a cancellation or completion quickly), online with
+ * no order, and deliberately offline. Online without an order was 6 s too, which was most of an idle rider's
+ * ~25 requests a minute; accepting an offer fetches the order at once, so an assignment found by the poll is
+ * an admin's manual one, and 15 s (the offers cadence) is soon enough (O8, near-and-now docs/bug-register-2026-12.md).
+ */
 export const ACTIVE_ORDER_POLL_ONLINE_MS = 6000;
+export const ACTIVE_ORDER_POLL_IDLE_MS = 15000;
 export const ACTIVE_ORDER_POLL_OFFLINE_MS = 45000;
 /** Offers fallback poll; home.tsx's Realtime subscription delivers new offers instantly. */
 export const OFFERS_POLL_MS = 15000;
@@ -63,10 +69,10 @@ export function useRiderOrderPolling({
     if (!token) return;
     const interval = setInterval(
       fetchActiveOrder,
-      isOnline ? ACTIVE_ORDER_POLL_ONLINE_MS : ACTIVE_ORDER_POLL_OFFLINE_MS
+      !isOnline ? ACTIVE_ORDER_POLL_OFFLINE_MS : hasActiveOrder ? ACTIVE_ORDER_POLL_ONLINE_MS : ACTIVE_ORDER_POLL_IDLE_MS
     );
     return () => clearInterval(interval);
-  }, [token, isOnline, fetchActiveOrder]);
+  }, [token, isOnline, hasActiveOrder, fetchActiveOrder]);
 
   useEffect(() => {
     if (!token) return;

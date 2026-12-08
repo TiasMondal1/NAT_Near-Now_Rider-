@@ -20,6 +20,7 @@ import { flushSync } from "react-dom";
 import {
   useRiderOrderPolling,
   ACTIVE_ORDER_POLL_ONLINE_MS,
+  ACTIVE_ORDER_POLL_IDLE_MS,
   ACTIVE_ORDER_POLL_OFFLINE_MS,
   OFFERS_POLL_MS,
 } from "../lib/useRiderOrderPolling.ts";
@@ -112,8 +113,9 @@ test("no request loop while an order is active: one fetch per 6 s tick", async (
   h.unmount();
 });
 
-test("cadence: active order every 6 s online, every 45 s offline", async () => {
+test("cadence: active order every 6 s with an order, 15 s online without one, 45 s offline", async () => {
   assert.equal(ACTIVE_ORDER_POLL_ONLINE_MS, 6000);
+  assert.equal(ACTIVE_ORDER_POLL_IDLE_MS, 15000);
   assert.equal(ACTIVE_ORDER_POLL_OFFLINE_MS, 45000);
   assert.equal(OFFERS_POLL_MS, 15000);
 
@@ -131,9 +133,12 @@ test("cadence: active order every 6 s online, every 45 s offline", async () => {
   const online = mountHarness();
   await signIn(online, { online: true });
   const base2 = online.log.active.length;
-  mock.timers.tick(ACTIVE_ORDER_POLL_ONLINE_MS);
+  mock.timers.tick(ACTIVE_ORDER_POLL_IDLE_MS - 1);
   await settle();
-  assert.equal(online.log.active.length, base2 + 1, "online: one fetch at 6 s");
+  assert.equal(online.log.active.length, base2, "online, no order: nothing before 15 s");
+  mock.timers.tick(1);
+  await settle();
+  assert.equal(online.log.active.length, base2 + 1, "online, no order: one fetch at 15 s");
   online.unmount();
 });
 
@@ -147,7 +152,7 @@ test("offers: fetched now and every 15 s while online with no active order; clea
 
   // An order gets assigned: offers are cleared and no longer polled.
   h.server.order = { id: "o1", order_code: "NN1" };
-  mock.timers.tick(ACTIVE_ORDER_POLL_ONLINE_MS);
+  mock.timers.tick(ACTIVE_ORDER_POLL_IDLE_MS);
   await settle();
   const clearedAfterAssign = h.log.cleared;
   assert.ok(clearedAfterAssign >= 1, "offers cleared when an order is active");
@@ -184,7 +189,7 @@ test("no stale closure: finishing the order restarts offers; a new session uses 
   h.set(() => h.api.setToken("t2"));
   await settle();
   assert.equal(h.log.active.length, before + 1, "one fetch for the new session");
-  mock.timers.tick(ACTIVE_ORDER_POLL_ONLINE_MS);
+  mock.timers.tick(ACTIVE_ORDER_POLL_IDLE_MS);
   await settle();
   assert.deepEqual(h.log.active.slice(before), ["t2", "t2"], "interval calls the current fetcher");
   assert.equal(h.log.offers.at(-1), "t2", "offers use the current fetcher");
