@@ -1,6 +1,6 @@
-import { Stack, useRouter, useSegments } from "expo-router";
+import { Stack, useRouter, useSegments, type Href } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { View } from "react-native";
+import { Platform, View } from "react-native";
 import { useEffect, useRef, useState } from "react";
 import Constants from "expo-constants";
 import { Colors } from "../constants/theme";
@@ -19,10 +19,25 @@ import { UpdateRequiredGate } from "../components/UpdateRequiredGate";
 import { stopBackgroundLocationTracking } from "../lib/backgroundLocationTask";
 import { initCrashReporting, setCrashUser } from "../lib/crashReporting";
 import { registerForOrderPushes } from "../lib/pushRegistration";
-import { notifyOfferPush, ORDER_OFFER_PUSH_TYPE } from "../lib/orderRing";
+import { notifyOfferPush } from "../lib/orderRing";
+import { findPushType, OFFER_PUSH_TYPE, pushHasVisibleText, pushPlaysSoundInApp } from "../lib/offerAlertRules";
+import { cancelAllOfferRings, setupOfferAlertHandling } from "../lib/offerRingAlert";
+import { resetTo } from "../lib/navigation";
+import { handleNotificationTap } from "../lib/notificationTaps";
+import { logEvent, notePush, startDiagnosticsLog } from "../lib/diagnosticsLog";
+import { isDevToolsEnabled } from "../lib/devTools";
+import CrashAutoReporter from "../components/CrashAutoReporter";
+import { useReduceMotion } from "../lib/motionPrefs";
+import { forgetWeather } from "../lib/weather";
 
 // Before any component mounts so early render errors are captured too.
 initCrashReporting();
+// On-phone activity log (lib/diagnosticsLog.ts): loads the saved log and
+// notes app state changes. Local only; no requests.
+startDiagnosticsLog();
+// Read the per-phone developer tools flag once now, so code that has to
+// answer synchronously (the demo order's request interceptor) can.
+void isDevToolsEnabled();
 
 // expo-notifications is unsupported in Expo Go (SDK 53+); skip in that environment
 const isExpoGo = Constants.executionEnvironment === "storeClient";
@@ -38,15 +53,22 @@ if (!isExpoGo) {
     // Only runs while the app is on screen. An order request is rung there
     // by the in-app loop (lib/orderRing.ts), which stops the moment the rider
     // answers; the notification's own 15 s sound cannot be stopped, so it is
-    // muted here and left to play only when the app is not on screen.
-    handleNotification: async (notification) => ({
-      shouldShowAlert: true,
-      shouldPlaySound:
-        (notification.request.content.data as { type?: string } | null)?.type !== ORDER_OFFER_PUSH_TYPE,
-      shouldSetBadge: false,
-      shouldShowBanner: true,
-      shouldShowList: true,
-    }),
+    // muted here and left to play only when the app is not on screen. News
+    // (approval, documents, profile changes) is muted too: every rider push
+    // comes on the order channel, so it sounded like a request
+    // (lib/offerAlertRules.ts pushPlaysSoundInApp). A data-only push has no
+    // text, so it gets no (empty) banner; it still tells Home to fetch.
+    handleNotification: async (notification) => {
+      const type = findPushType({ data: notification.request.content.data });
+      const visible = pushHasVisibleText(notification);
+      return {
+        shouldShowAlert: visible,
+        shouldPlaySound: visible && pushPlaysSoundInApp(type),
+        shouldSetBadge: false,
+        shouldShowBanner: visible,
+        shouldShowList: visible,
+      };
+    },
   });
 }
 
@@ -75,13 +97,27 @@ export default function RootLayout() {
   // without that gate (notifications, preferences, billing) never did.
   const segmentsRef = useRef(segments);
   segmentsRef.current = segments;
+  //
+  // constants/api.ts calls it only once the login is really gone (a 401 is
+  // re-checked first), with the reason, so /phone can say why
+  // (`signedOut`: "expired" | "elsewhere").
   useEffect(() => {
-    setSessionExpiredHandler(() => {
+    setSessionExpiredHandler((reason) => {
+      logEvent("app", `signed out (${reason}) → /phone`);
       setIsLoggedIn(false);
       setCrashUser(null);
       stopBackgroundLocationTracking().catch(() => {});
+      // A signed-out phone must not keep ringing for the old login's requests.
+      void cancelAllOfferRings();
+      // Same as logout(): the next login must not see this rider's area.
+      forgetWeather().catch(() => {});
       const current = segmentsRef.current[0];
-      if (current !== "phone" && current !== "otp") router.replace("/phone");
+      if (current !== "phone" && current !== "otp") {
+        // resetTo, not replace: replacing only the top screen left the old
+        // account's tabs mounted under the login screen, one back press away
+        // and still polling.
+        resetTo({ pathname: "/phone", params: { signedOut: reason } });
+      }
     });
   }, [router]);
 
@@ -111,25 +147,31 @@ export default function RootLayout() {
     registerForOrderPushes({ prompt: true }).catch((err) => {
       console.warn("Push notification setup failed:", err);
     });
+    // Accept / Ignore / a tap on the ringing alert (lib/offerRingAlert.ts),
+    // including the press that launched the app.
+    void setupOfferAlertHandling();
 
     // Tell Home the moment an order request's push lands, so the request
     // shows and rings without waiting for Realtime or the next poll.
     notificationListener.current = Notifications!.addNotificationReceivedListener((notification) => {
-      const type = (notification.request.content.data as { type?: string } | null)?.type;
-      if (type === ORDER_OFFER_PUSH_TYPE) notifyOfferPush();
+      // findPushType also reads a data-only push, whose fields arrive packed.
+      const type = findPushType({ data: notification.request.content.data });
+      notePush(type, false);
+      if (type === OFFER_PUSH_TYPE) notifyOfferPush();
     });
 
+    // Each push type opens its screen (lib/navigationRules.ts tapTarget):
+    // new_order its delivery, new_order_offer and rider_approved Home,
+    // document_rejected Documents, profile_change_reviewed Profile. Delivery
+    // and Documents open over the current screen, so an active delivery stays
+    // underneath; tabs are reached with dismissTo, never a second copy.
     responseListener.current = Notifications!.addNotificationResponseReceivedListener((response) => {
-      const data = response.notification.request.content.data as Record<string, string>;
-      // "new_order" (assignDeliveryAgent) means this order is already assigned
-      // to this rider, so it can be opened directly. Every other push type
-      // (new_order_offer, profile_change_reviewed, document_rejected,
-      // rider_approved) has no single order to deep-link to and previously
-      // did nothing on tap — preserved here so tapping one of those doesn't
-      // yank the rider off an active delivery screen they're mid-flow on.
-      if (data?.type === "new_order" && data?.orderId) {
-        router.push({ pathname: "/delivery/[orderId]", params: { orderId: data.orderId } });
-      }
+      const tappedType = (response.notification.request.content.data as { type?: string } | null)?.type;
+      logEvent("push", `tapped ${tappedType || "untyped"}`);
+      // On the splash, leave it: the splash replaces itself and would replace
+      // the opened screen too. It replays the launch tap after its replace.
+      if ((segmentsRef.current as readonly string[]).length === 0) return;
+      handleNotificationTap(response);
     });
 
     return () => {
@@ -163,9 +205,12 @@ export default function RootLayout() {
         current === "(tabs)" || current === "delivery" || inVerificationFlow;
 
       // OTP done but profile form not finished — keep them on /signup.
+      // resetTo throughout: each of these changes the app's "root", and a
+      // plain replace left the screen below (/phone, the old tabs) one back
+      // press away.
       if (loggedIn && session?.needsSignupCompletion) {
         if (!inSignupFlow && current !== "otp") {
-          router.replace({
+          resetTo({
             pathname: "/signup",
             params: {
               phone: session.user?.phone || "",
@@ -176,15 +221,20 @@ export default function RootLayout() {
         return;
       }
 
+      // A fresh login on /otp routes itself once the verify call returns; this
+      // effect does not re-run while it waits (the segments do not change).
+      // Skipped when the rider moved on while the route was being worked out.
       if (loggedIn && inAuthFlow && session?.token) {
+        let route: Href = "/signup";
         try {
-          router.replace(await resolveAuthenticatedRoute(session.token, { forceDetailsLanding: true }));
+          route = await resolveAuthenticatedRoute(session.token, { forceDetailsLanding: true });
         } catch {
-          router.replace("/signup");
+          // keep /signup
         }
+        if (mounted) resetTo(route);
       } else if (!loggedIn && (inProtectedFlow || inSignupFlow)) {
         // Signup without a session (ticket-only) is allowed; only kick protected screens.
-        if (inProtectedFlow) router.replace("/phone");
+        if (inProtectedFlow) resetTo("/phone");
       }
     })();
 
@@ -195,6 +245,7 @@ export default function RootLayout() {
   // profile-change outcome is surfaced no matter which tab/screen the rider
   // happens to be on when the admin reviews it.
   const { outcome, dismiss } = useProfileChangeOutcomeGate(isLoggedIn);
+  const reduceMotion = useReduceMotion();
 
   return (
     <ErrorBoundary>
@@ -203,13 +254,25 @@ export default function RootLayout() {
         <Stack
           screenOptions={{
             headerShown: false,
+            // Cream under every screen, so a push never flashes white.
             contentStyle: { backgroundColor: Colors.bg },
-            animation: "slide_from_right",
+            // The iOS-style push on Android too (the pushed screen slides in
+            // over the old one, which drifts left); none with "Reduce motion".
+            animation: reduceMotion ? "none" : Platform.OS === "android" ? "ios_from_right" : "default",
           }}
-        />
+        >
+          {/* Listed first so it stays the stack's first route (the splash). */}
+          <Stack.Screen name="index" />
+          {/* One screen per order: opening the same order reuses its screen,
+              another order opens on top of it (router.navigate would otherwise
+              swap the order under the screen's state, lib/navigation.ts). */}
+          <Stack.Screen name="delivery/[orderId]" dangerouslySingular />
+        </Stack>
         <ProfileChangeOutcomeModal outcome={outcome} onDismiss={dismiss} />
         {/* Above everything: an install below the server's minimum build is asked to update (2026-11-17). */}
         <UpdateRequiredGate />
+        {/* After a crash: report it automatically on the next start, with a short banner (lib/crashReport.ts). */}
+        <CrashAutoReporter />
       </View>
     </ErrorBoundary>
   );

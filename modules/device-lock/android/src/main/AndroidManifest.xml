@@ -1,0 +1,22 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <!--
+      Delivery-request card shown over the lock screen (lib/offerRingAlert.ts
+      fullScreenAction). Its own task (empty taskAffinity, singleInstance) so
+      launching or closing it never brings the app itself forward behind the
+      lock screen. It shows only the request line the lock-screen
+      notification already shows; opening the request asks for the unlock
+      first. Same activity as the shopkeeper app's (5e9b11a).
+    -->
+    <activity
+      android:name="com.nearandnow.devicelock.OrderAlertActivity"
+      android:exported="false"
+      android:excludeFromRecents="true"
+      android:launchMode="singleInstance"
+      android:taskAffinity=""
+      android:showWhenLocked="true"
+      android:turnScreenOn="true"
+      android:screenOrientation="portrait"
+      android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+  </application>
+</manifest>

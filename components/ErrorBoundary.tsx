@@ -2,6 +2,7 @@ import React from "react";
 import { View, Text, TouchableOpacity, StyleSheet } from "react-native";
 import { Colors, Spacing, BorderRadius } from "../constants/theme";
 import { captureException } from "../lib/crashReporting";
+import { markCrash } from "../lib/crashReport";
 
 // An unhandled render exception anywhere in the tree previously crashed the
 // whole app with no fallback UI — the rider was left staring at a blank/
@@ -27,6 +28,8 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
     // app yet, so the device log is the only trace of a production crash.
     console.error("[ErrorBoundary]", error, info?.componentStack);
     captureException(error, { componentStack: info?.componentStack });
+    // The next start sends a report automatically (components/CrashAutoReporter).
+    void markCrash("error-screen", error?.message || "Render error");
   }
 
   render() {
@@ -62,7 +65,7 @@ const styles = StyleSheet.create({
   title: {
     fontSize: 20,
     fontWeight: "700",
-    color: Colors.danger,
+    color: Colors.dangerText,
     marginBottom: 12,
     textAlign: "center",
   },
@@ -80,7 +83,7 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
   },
   retryText: {
-    color: "#fff",
+    color: Colors.accentText,
     fontSize: 15,
     fontWeight: "600",
   },

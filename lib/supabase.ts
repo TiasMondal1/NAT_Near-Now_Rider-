@@ -51,6 +51,19 @@ export const supabase = createClient(
   }
 );
 
+/**
+ * Suffix for a realtime topic, new for every subscription. supabase.channel()
+ * hands back the existing channel for a topic still in its list (a channel
+ * stays there until its unsubscribe completes), and adding .on() to an
+ * already joined channel throws (realtime-js 2.110). Home and
+ * pending-verification both watched `rider-status:<id>`, and one screen's
+ * removeChannel also tore down the other's subscription. The postgres_changes
+ * filter, not the topic, selects the rows, so this changes nothing server-side.
+ */
+export function uniqueTopicSuffix(): string {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+}
+
 // supabase-js only refreshes tokens while it believes the app is in the
 // foreground; wire that to React Native's AppState as the docs recommend.
 if (isSupabaseConfigured) {

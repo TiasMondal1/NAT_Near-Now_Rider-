@@ -1,21 +1,27 @@
 import { AppState, Platform, Vibration } from "react-native";
 import Constants from "expo-constants";
 import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from "expo-audio";
+import { logEvent } from "./diagnosticsLog";
+import { isReplaceableOfferBanner, OFFER_PUSH_TYPE } from "./offerAlertRules";
 
 /**
- * The order-request ring: the order sound on a loop, with vibration, from the
- * moment a request is waiting until the rider accepts or ignores it (or the
- * request goes away). Home starts and stops it; nothing else should.
+ * The in-app order-request ring: the order sound on a loop, with vibration,
+ * from the moment a request is waiting until the rider accepts or ignores it
+ * (or the request goes away). Home starts and stops it through its hand-off
+ * (lib/useOfferRingHandoff.ts); nothing else should.
  *
  * What it covers and what it cannot:
  *  - App open: rings straight away. The push notification's own sound is
  *    muted in app/_layout.tsx so the two do not overlap.
- *  - App in the background or phone locked, app still running: the push
- *    notification plays the sound once (the system does that, and it cannot
- *    be muted from here), then this loop takes over when that has finished.
+ *  - App in the background or phone locked, app still running: on Android
+ *    builds with the ringing notification (lib/offerRingAlert.ts) the
+ *    hand-off stops this loop and raises that instead, which shows on the
+ *    lock screen. Elsewhere (iOS, older builds) the push notification plays
+ *    the sound once, then this loop takes over when that has finished.
  *  - App closed by the system or swiped away: no JavaScript runs, so only
- *    the push notification rings, once per push. Repeating there needs the
- *    server to send the push again while the request is unanswered.
+ *    the push notification rings, once per push. A data-only copy of the
+ *    push from the server would ring there too (lib/backgroundNotifications.ts);
+ *    the backend does not send one yet.
  *
  * The loop plays on the media volume, not the notification volume. The
  * vibration is there so a rider with media turned down still notices.
@@ -29,7 +35,7 @@ const ORDER_SOUND = require("../assets/sounds/order_chime.mp3");
 export const PUSH_SOUND_MS = 15_500;
 
 /** Push `data.type` of an order request (see app/_layout.tsx). */
-export const ORDER_OFFER_PUSH_TYPE = "new_order_offer";
+export const ORDER_OFFER_PUSH_TYPE = OFFER_PUSH_TYPE;
 
 const VIBRATION_PATTERN = [0, 700, 500, 700, 1600];
 
@@ -57,6 +63,7 @@ function prepareAudioMode(): Promise<void> {
       interruptionMode: "duckOthers",
     }).catch((err) => {
       console.warn("[orderRing] audio mode not set:", err);
+      logEvent("error", `ring: audio mode not set: ${err instanceof Error ? err.message : String(err)}`);
     });
   }
   return audioModeReady;
@@ -75,7 +82,7 @@ async function dismissOfferNotifications(): Promise<void> {
     const presented = await Notifications.getPresentedNotificationsAsync();
     await Promise.all(
       presented
-        .filter((n) => (n.request.content.data as { type?: string } | null)?.type === ORDER_OFFER_PUSH_TYPE)
+        .filter((n) => isReplaceableOfferBanner(n.request.content.data, true))
         .map((n) => Notifications.dismissNotificationAsync(n.request.identifier))
     );
   } catch {
@@ -107,6 +114,7 @@ async function beginLoop(): Promise<void> {
   } catch (err) {
     // The vibration above still runs; a missing sound must not break Home.
     console.warn("[orderRing] could not play the order sound:", err);
+    logEvent("error", `ring: could not play the order sound: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -118,6 +126,7 @@ export function isOrderRinging(): boolean {
 export function startOrderRing(): void {
   if (ringing) return;
   ringing = true;
+  logEvent("ring", `order request ringing (${AppState.currentState})`);
 
   if (AppState.currentState === "active") {
     void beginLoop();
@@ -136,6 +145,7 @@ export function startOrderRing(): void {
 export function stopOrderRing(): void {
   if (!ringing) return;
   ringing = false;
+  logEvent("ring", "ring stopped");
   if (startTimer) clearTimeout(startTimer);
   startTimer = null;
   appStateSub?.remove();

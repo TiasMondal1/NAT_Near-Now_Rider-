@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { getSession } from "../session";
 import { apiFetch } from "../constants/api";
 import { fetchUnreadNotificationsShared, invalidateUnreadNotificationsCache } from "./unreadNotificationsCache";
+import { useSmartPoll } from "./useSmartPoll";
 
 const POLL_MS = 20_000;
 
@@ -29,44 +30,38 @@ export function useProfileChangeOutcomeGate(isLoggedIn: boolean) {
   // unread and the next poll would immediately re-show the same modal.
   const dismissedIdsRef = useRef<Set<string>>(new Set());
 
-  useEffect(() => {
-    // getSession()/check() already no-op without a token, but the interval
-    // itself used to start unconditionally at app mount and run for the
-    // app's entire lifetime — including the phone/OTP screens pre-login,
-    // where it can never do anything. Gating the timer itself on isLoggedIn
-    // avoids that needless idle poll. Found 2026-09-09.
-    if (!isLoggedIn) return;
-    let cancelled = false;
-
-    const check = async () => {
-      if (dismissingRef.current) return;
-      try {
-        const s: any = await getSession();
-        if (!s?.token || cancelled) return;
-        const data = await fetchUnreadNotificationsShared(s.token);
-        if (cancelled || !Array.isArray(data)) return;
-        const next = data.find(
-          (n) => n.type === "profile_change_reviewed" && !dismissedIdsRef.current.has(n.id)
-        );
-        if (next) {
-          setOutcome({
-            notificationId: next.id,
-            approved: !!next.data?.approved,
-            rejectionReason: next.data?.rejectionReason ?? null,
-          });
-        }
-      } catch {
-        // Non-critical — next poll tick tries again.
+  // Answers that arrive after logout must not show a modal.
+  const loggedInRef = useRef(isLoggedIn);
+  loggedInRef.current = isLoggedIn;
+  const check = useCallback(async () => {
+    if (dismissingRef.current) return;
+    try {
+      const s: any = await getSession();
+      if (!s?.token || !loggedInRef.current) return;
+      const data = await fetchUnreadNotificationsShared(s.token);
+      if (!loggedInRef.current || !Array.isArray(data)) return;
+      const next = data.find(
+        (n) => n.type === "profile_change_reviewed" && !dismissedIdsRef.current.has(n.id)
+      );
+      if (next) {
+        setOutcome({
+          notificationId: next.id,
+          approved: !!next.data?.approved,
+          rejectionReason: next.data?.rejectionReason ?? null,
+        });
       }
-    };
+    } catch {
+      // Non-critical — next poll tick tries again.
+    }
+  }, []);
 
-    void check();
-    const id = setInterval(check, POLL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(id);
-    };
-  }, [isLoggedIn]);
+  // getSession()/check() already no-op without a token, but the interval
+  // itself used to start unconditionally at app mount and run for the
+  // app's entire lifetime — including the phone/OTP screens pre-login,
+  // where it can never do anything. Gating the timer itself on isLoggedIn
+  // avoids that needless idle poll. Found 2026-09-09. One check at a time,
+  // paused in the background, checked at once on login and on return.
+  useSmartPoll(check, { intervalMs: POLL_MS, enabled: isLoggedIn, immediate: true });
 
   const dismiss = async () => {
     const current = outcome;

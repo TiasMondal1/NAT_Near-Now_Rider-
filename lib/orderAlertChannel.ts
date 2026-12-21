@@ -31,3 +31,19 @@ export function ensureOrdersChannel(Notifications: NotificationsModule) {
     sound: ORDER_CHIME_SOUND,
   });
 }
+
+/**
+ * The quiet channel for news (approval, documents, profile changes). The
+ * backend sends every rider push on orders_v2 today, so news plays the order
+ * chime in the background; it exists so the backend can move news here
+ * (channelId "general") without an app update. Default importance and the
+ * phone's normal notification sound, never the order chime.
+ */
+export const GENERAL_CHANNEL_ID = "general";
+
+export function ensureGeneralChannel(Notifications: NotificationsModule) {
+  return Notifications.setNotificationChannelAsync(GENERAL_CHANNEL_ID, {
+    name: "Updates",
+    importance: Notifications.AndroidImportance.DEFAULT,
+  });
+}

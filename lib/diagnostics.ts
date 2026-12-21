@@ -14,10 +14,13 @@ import * as Location from "expo-location";
 import * as TaskManager from "expo-task-manager";
 import { API_BASE, apiFetch } from "../constants/api";
 import { getSession } from "../session";
-import { BACKGROUND_LOCATION_TASK } from "./backgroundLocationTask";
+import { BACKGROUND_LOCATION_TASK, getLastLocationServiceCheck } from "./backgroundLocationTask";
 import { fetchBillingInfo } from "./billingInfo";
 import { DevNotifications, IS_EXPO_GO } from "./devTools";
 import { ORDERS_CHANNEL_ID } from "./orderAlertChannel";
+import { OFFER_BACKGROUND_TASK } from "./offerAlertRules";
+import { describeOrderAlertChannels, LOCK_SCREEN_ALERTS_AVAILABLE } from "./offerRingAlert";
+import { canUseFullScreenIntent } from "./alertSetup";
 import { restoreRiderRealtimeSession } from "./riderRealtimeAuth";
 import {
   fetchVerificationDocuments,
@@ -317,9 +320,19 @@ const CHECKS: Check[] = [
       if (!(await TaskManager.isAvailableAsync())) return { status: "fail", detail: "Background tasks are not available in this build" };
       if (!TaskManager.isTaskDefined(BACKGROUND_LOCATION_TASK)) return { status: "fail", detail: "The task is not defined" };
       const running = await TaskManager.isTaskRegisteredAsync(BACKGROUND_LOCATION_TASK);
+      // What the check 3 s after the last start found (lib/backgroundLocationTask.ts).
+      const last = getLastLocationServiceCheck();
+      if (last && !last.up) {
+        return {
+          status: "warn",
+          detail: `Last start: ${last.detail}. Without "Allow all the time" location, Android stops it and background updates time out.`,
+        };
+      }
       return {
         status: "pass",
-        detail: running ? "Ready and running now" : "Ready. It runs while you are online and the app is in the background.",
+        detail: running
+          ? "Ready and running now"
+          : `Ready. It runs while you are online and the app is in the background.${last ? " The last start worked." : ""}`,
       };
     },
   },
@@ -353,6 +366,38 @@ const CHECKS: Check[] = [
           channel.sound ? "order chime" : "no sound"
         }`,
       };
+    },
+  },
+  {
+    // What Android has actually set for both order channels: a phone maker
+    // or the rider can turn a channel's sound or pop-up off after the app
+    // created it ("sounds but doesn't show" was a phone setting, not a bug).
+    id: "alert-channels",
+    label: "Ringing alert",
+    run: async () => {
+      if (Platform.OS !== "android") return { status: "skip", detail: "Android only" };
+      if (!LOCK_SCREEN_ALERTS_AVAILABLE) {
+        return { status: "warn", detail: "Not in this build: requests ring only while the app is open or running" };
+      }
+      const channels = await describeOrderAlertChannels();
+      const fullScreen = canUseFullScreenIntent();
+      const fullScreenText =
+        fullScreen == null ? "full-screen permission unknown" : fullScreen ? "full-screen allowed" : "full-screen NOT allowed";
+      const problem = channels.includes("BLOCKED") || channels.includes("sound OFF") || fullScreen === false;
+      return { status: problem ? "warn" : "pass", detail: `${channels} · ${fullScreenText}` };
+    },
+  },
+  {
+    // Rings for a data-only offer push with the app closed. Registered after
+    // login (lib/pushRegistration.ts); idle until the backend sends one.
+    id: "background-push-task",
+    label: "Background push task",
+    run: async () => {
+      if (Platform.OS !== "android" || !LOCK_SCREEN_ALERTS_AVAILABLE) return { status: "skip", detail: "Needs the ringing alert (Android)" };
+      const registered = await TaskManager.isTaskRegisteredAsync(OFFER_BACKGROUND_TASK);
+      return registered
+        ? { status: "pass", detail: "Registered. It rings for a data-only request push (the server does not send those yet)." }
+        : { status: "warn", detail: "Not registered yet. It is registered after login once notifications are allowed." };
     },
   },
   {

@@ -8,13 +8,17 @@ import {
   ActivityIndicator,
   RefreshControl,
   Alert,
+  Modal,
+  ScrollView,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Colors, Spacing, BorderRadius } from "../constants/theme";
+import { ScreenHeader } from "../components/ScreenHeader";
 import { apiFetch } from "../constants/api";
-import { getSession } from "../session";
+import { getSession, lastSessionReadFailed } from "../session";
+import { goBackOr, openTapTarget, resetTo, useHardwareBackTo } from "../lib/navigation";
+import { tapTarget } from "../lib/navigationRules";
 
 interface AppNotification {
   id: string;
@@ -37,8 +41,13 @@ function timeAgo(iso: string): string {
 }
 
 export default function NotificationsScreen() {
-  const router = useRouter();
   const [token, setToken] = useState("");
+  // A notification with no screen to open: shown here in full (rows cut the
+  // message to 2 lines, with no way to read the rest).
+  const [openNotice, setOpenNotice] = useState<AppNotification | null>(null);
+  // Back pops to the screen underneath, or goes Home when there is none (a
+  // deep link on web). The sheet above closes first (Modal onRequestClose).
+  useHardwareBackTo("/(tabs)/home");
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -67,6 +76,8 @@ export default function NotificationsScreen() {
         // false) never runs, and this screen spins forever. Found
         // 2026-08-26 during a crash-risk audit.
         setLoading(false);
+        // Really signed out: the login screen, not an empty Inbox.
+        if (!lastSessionReadFailed()) resetTo("/phone");
         return;
       }
       setToken(session.token);
@@ -125,38 +136,39 @@ export default function NotificationsScreen() {
     [token, notifications, revertToUnread]
   );
 
+  // Same targets as a push tap (lib/navigationRules.ts tapTarget): the
+  // delivery opens over this screen (double tap guarded), Home and Profile go
+  // back to the tabs underneath (no second copy of the tabs), Documents opens
+  // over this screen. Types with no screen open the full text.
   const openNotification = useCallback(
     (item: AppNotification) => {
       markOneRead(item.id);
-      const orderId = item.data?.orderId;
-      if (item.type === "new_order" && typeof orderId === "string") {
-        router.push({ pathname: "/delivery/[orderId]", params: { orderId } });
-      } else if (item.type === "new_order_offer") {
-        // dismissTo, not push: push stacked a second copy of the tabs (and a
-        // second Home, polling and tracking) on top of this screen.
-        router.dismissTo("/(tabs)/home");
-      }
+      const target = tapTarget(item.type, item.data);
+      if (target) openTapTarget(target);
+      else setOpenNotice(item);
     },
-    [markOneRead, router]
+    [markOneRead]
   );
 
   const unreadCount = notifications.filter((n) => !n.is_read).length;
 
   return (
     <SafeAreaView style={styles.safe}>
-      <View style={styles.header}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
-          <MaterialCommunityIcons name="arrow-left" size={22} color={Colors.text} />
-        </TouchableOpacity>
-        <Text style={styles.title}>Notifications</Text>
-        {unreadCount > 0 ? (
-          <TouchableOpacity onPress={markAllRead}>
-            <Text style={styles.markAll}>Mark all read</Text>
-          </TouchableOpacity>
-        ) : (
-          <View style={{ width: 40 }} />
-        )}
-      </View>
+      <ScreenHeader
+        title="Notifications"
+        onBack={() => goBackOr("/(tabs)/home")}
+        right={
+          unreadCount > 0 ? (
+            <TouchableOpacity
+              onPress={markAllRead}
+              style={styles.markAllBtn}
+              accessibilityRole="button"
+            >
+              <Text style={styles.markAll}>Mark all read</Text>
+            </TouchableOpacity>
+          ) : undefined
+        }
+      />
 
       {loading ? (
         <View style={styles.center}>
@@ -174,7 +186,7 @@ export default function NotificationsScreen() {
           ListEmptyComponent={
             loadError ? (
               <View style={styles.empty}>
-                <MaterialCommunityIcons name="wifi-alert" size={48} color={Colors.warning} />
+                <MaterialCommunityIcons name="wifi-alert" size={48} color={Colors.warningText} />
                 <Text style={styles.emptyTitle}>Couldn&apos;t load notifications</Text>
                 <Text style={styles.emptyText}>Check your connection and try again.</Text>
                 <TouchableOpacity
@@ -206,32 +218,45 @@ export default function NotificationsScreen() {
                   <Text style={styles.cardTitle} numberOfLines={1}>{item.title}</Text>
                   {!item.is_read && <View style={styles.dot} />}
                 </View>
-                <Text style={styles.cardMessage} numberOfLines={2}>{item.message}</Text>
-                <Text style={styles.cardTime}>{timeAgo(item.created_at)}</Text>
+                <Text style={[styles.cardMessage, !item.is_read && styles.cardTextUnread]} numberOfLines={2}>
+                  {item.message}
+                </Text>
+                <Text style={[styles.cardTime, !item.is_read && styles.cardTextUnread]}>{timeAgo(item.created_at)}</Text>
               </View>
             </TouchableOpacity>
           )}
         />
       )}
+
+      <Modal
+        visible={openNotice !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setOpenNotice(null)}
+      >
+        <TouchableOpacity style={styles.sheetOverlay} activeOpacity={1} onPress={() => setOpenNotice(null)}>
+          {/* Inner press is swallowed so a tap on the text does not close it. */}
+          <TouchableOpacity style={styles.sheet} activeOpacity={1} onPress={() => {}}>
+            <Text style={styles.sheetTitle}>{openNotice?.title}</Text>
+            {openNotice ? <Text style={styles.cardTime}>{timeAgo(openNotice.created_at)}</Text> : null}
+            <ScrollView style={styles.sheetBody}>
+              <Text style={styles.sheetMessage}>{openNotice?.message}</Text>
+            </ScrollView>
+            <TouchableOpacity style={styles.sheetClose} onPress={() => setOpenNotice(null)} accessibilityRole="button">
+              <Text style={styles.sheetCloseText}>Close</Text>
+            </TouchableOpacity>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: Colors.bg },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.md,
-    backgroundColor: Colors.card,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.border,
-  },
-  backBtn: { width: 40, height: 40, borderRadius: BorderRadius.md, alignItems: "center", justifyContent: "center" },
-  title: { fontSize: 18, fontWeight: "700", color: Colors.text },
-  markAll: { fontSize: 13, fontWeight: "600", color: Colors.accent },
+  // 44 dp tall target in the header bar.
+  markAllBtn: { minHeight: 44, justifyContent: "center", paddingHorizontal: Spacing.xs },
+  markAll: { fontSize: 13, fontWeight: "600", color: Colors.accentInk },
 
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
 
@@ -251,7 +276,7 @@ const styles = StyleSheet.create({
     width: 36,
     height: 36,
     borderRadius: 18,
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -260,16 +285,45 @@ const styles = StyleSheet.create({
   dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: Colors.accent },
   cardMessage: { fontSize: 13, color: Colors.textMuted, marginTop: 2 },
   cardTime: { fontSize: 11, color: Colors.textMuted, marginTop: 6 },
+  // Unread cards are the sand surface, where textMuted is under 4.5:1.
+  cardTextUnread: { color: Colors.textSecondary },
 
   empty: { marginTop: 80, alignItems: "center", gap: 10, padding: 32 },
   emptyTitle: { fontSize: 16, fontWeight: "700", color: Colors.text },
   emptyText: { fontSize: 13, color: Colors.textMuted, textAlign: "center" },
+  // The primary button: white on the gold warning fill was 3:1.
   retryBtn: {
     marginTop: Spacing.md,
-    backgroundColor: Colors.warning,
+    backgroundColor: Colors.accent,
     borderRadius: BorderRadius.md,
     paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.sm,
+    minHeight: 44,
+    justifyContent: "center",
   },
-  retryBtnText: { color: "#fff", fontWeight: "600" },
+  retryBtnText: { color: Colors.accentText, fontWeight: "700" },
+
+  sheetOverlay: {
+    flex: 1,
+    backgroundColor: Colors.overlay,
+    justifyContent: "center",
+    padding: Spacing.lg,
+  },
+  sheet: {
+    backgroundColor: Colors.card,
+    borderRadius: BorderRadius.lg,
+    padding: Spacing.lg,
+    maxHeight: "80%",
+  },
+  sheetTitle: { fontSize: 16, fontWeight: "700", color: Colors.text },
+  sheetBody: { marginTop: Spacing.md },
+  sheetMessage: { fontSize: 14, color: Colors.text, lineHeight: 20 },
+  sheetClose: {
+    marginTop: Spacing.lg,
+    alignSelf: "stretch",
+    alignItems: "center",
+    paddingVertical: Spacing.sm,
+    borderRadius: BorderRadius.md,
+    backgroundColor: Colors.accent,
+  },
+  sheetCloseText: { color: Colors.accentText, fontWeight: "700" },
 });

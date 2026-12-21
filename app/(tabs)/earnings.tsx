@@ -7,12 +7,16 @@ import {
   TouchableOpacity,
   RefreshControl,
   ActivityIndicator,
-  Animated,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect } from "expo-router";
+import { useIsFocused } from "@react-navigation/native";
+import { useOnForeground } from "../../lib/useSmartPoll";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../../constants/theme";
+import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH, Motion } from "../../constants/theme";
+import { AnimatedNumber, FadeInView, PressableScale } from "../../components/ui";
+import { ScreenHeader } from "../../components/ScreenHeader";
+import { WeatherBar } from "../../components/weather/WeatherBanner";
 import { apiFetch } from "../../constants/api";
 import { getSession } from "../../session";
 import { ORDERS_PAGE_SIZE, appendPage, mergeFirstPage } from "../../lib/orderPaging";
@@ -20,6 +24,7 @@ import { formatOrderDate } from "../../lib/formatDate";
 import {
   earningDate,
   earningsWindow,
+  msToNextDay,
   summariseLocally,
   summaryPath,
   todayRows,
@@ -32,6 +37,8 @@ import {
 // walk. The backend caps a page at 200; 50 pages = 10k deliveries.
 const LEGACY_PAGE_SIZE = 200;
 const LEGACY_MAX_PAGES = 50;
+// Retry delay when the midnight refetch failed and "Today" still shows yesterday.
+const ROLLOVER_RETRY_MS = 60_000;
 
 type OrdersPage = { success: boolean; orders: EarningsRow[]; has_more?: boolean };
 
@@ -54,6 +61,14 @@ async function walkCompletedHistory(token: string): Promise<EarningsRow[]> {
 }
 
 type Period = "today" | "week" | "all";
+
+const formatRupees = (n: number) => `\u20B9${n.toFixed(0)}`;
+
+/** A delivery count that counts up when it lands; a dash while it is unknown. */
+function QuickStatValue({ value, color }: { value: number | undefined; color: string }) {
+  if (value == null) return <Text style={[styles.quickStatValue, { color }]}>{"\u2014"}</Text>;
+  return <AnimatedNumber style={[styles.quickStatValue, { color }]} value={value} />;
+}
 
 export default function EarningsScreen() {
   // Totals for all three periods, plus the deliveries of the last 7 days
@@ -85,16 +100,6 @@ export default function EarningsScreen() {
   // Set once the backend answers 404 for /earnings/summary (it predates the
   // endpoint): this run then uses the old full-history walk for everything.
   const legacyBackendRef = useRef(false);
-
-  const fadeAnim = useRef(new Animated.Value(0)).current;
-  const slideAnim = useRef(new Animated.Value(20)).current;
-
-  useEffect(() => {
-    Animated.parallel([
-      Animated.timing(fadeAnim, { toValue: 1, duration: 400, useNativeDriver: true }),
-      Animated.timing(slideAnim, { toValue: 0, duration: 400, useNativeDriver: true }),
-    ]).start();
-  }, [fadeAnim, slideAnim]);
 
   useEffect(() => {
     (async () => {
@@ -227,13 +232,37 @@ export default function EarningsScreen() {
   // re-focus: one summary call, plus the All Time list's newest page if the
   // rider has already opened it. No separate mount effect — that doubled the
   // first load.
-  useFocusEffect(
-    useCallback(() => {
-      if (!token) return;
-      void fetchSummary();
-      if (allLoadedRef.current) void loadAllFirstPage(true);
-    }, [token, fetchSummary, loadAllFirstPage])
-  );
+  const refreshOnReturn = useCallback(() => {
+    if (!token) return;
+    void fetchSummary();
+    if (allLoadedRef.current) void loadAllFirstPage(true);
+  }, [token, fetchSummary, loadAllFirstPage]);
+  useFocusEffect(refreshOnReturn);
+  // Returning to the app does not re-focus the tab: left open overnight,
+  // "Today" kept showing yesterday until the rider switched tabs.
+  const isFocused = useIsFocused();
+  useOnForeground(refreshOnReturn, isFocused);
+  // Left open on this tab past midnight (app in the foreground, so neither
+  // focus nor foreground fires): refetch so yesterday stops showing as Today.
+  // Re-armed whenever the window moves (todayStart changes after the fetch).
+  // If that refetch fails (offline at 00:00) todayStart does not move, so
+  // each firing bumps rolloverTick to re-arm, and while the shown day is
+  // still yesterday's and the load failed it retries every minute instead of
+  // waiting a whole day.
+  const [rolloverTick, setRolloverTick] = useState(0);
+  useEffect(() => {
+    if (!isFocused || !token) return;
+    const now = Date.now();
+    const staleDay = loadError && todayStart < earningsWindow(now).todayStart;
+    const t = setTimeout(
+      () => {
+        refreshOnReturn();
+        setRolloverTick((n) => n + 1);
+      },
+      staleDay ? ROLLOVER_RETRY_MS : msToNextDay(now) + 1_000
+    );
+    return () => clearTimeout(t);
+  }, [isFocused, token, todayStart, loadError, rolloverTick, refreshOnReturn]);
 
   // The All Time list loads the first time that period is opened.
   useEffect(() => {
@@ -257,8 +286,17 @@ export default function EarningsScreen() {
   // would drag "Avg ₹/delivery" down and look like underpayment.
   const payoutKnownCount = bucket?.payout_known ?? 0;
   const legacyOrderCount = deliveryCount - payoutKnownCount;
-  const showListError = period === "all" ? allError && allOrders.length === 0 : loadError && !summary;
+  // The first summary failed: totals are unknown, not zero. Show "—" and one
+  // error with Try again (in the header) instead of "₹0 · 0 deliveries",
+  // which read as real zero earnings.
+  const totalsUnavailable = loadError && !summary;
+  const showListError = period === "all" && allError && allOrders.length === 0;
   const listPending = period === "all" && !allLoaded && !allError;
+  const unknown = "\u2014";
+  const retryAll = () => {
+    void fetchSummary();
+    if (period === "all") void loadAllFirstPage(false);
+  };
 
 
   if (loading) {
@@ -269,30 +307,47 @@ export default function EarningsScreen() {
     );
   }
 
-  return (
-    <SafeAreaView style={styles.safe}>
-      <View style={styles.responsiveWrap}>
-      <Animated.View style={{ opacity: fadeAnim, transform: [{ translateY: slideAnim }] }}>
-        <Text style={styles.header}>Earnings</Text>
+  // Everything above the list scrolls with it (ListHeaderComponent): as a
+  // fixed block it took about 420dp, leaving a 360x640 phone one row of
+  // history and a strip-sized pull-to-refresh.
+  const listHeader = (
+      <FadeInView>
+        <ScreenHeader title="Earnings" />
+
+        {totalsUnavailable && (
+          <View style={styles.errorNotice} accessibilityRole="alert">
+            <MaterialCommunityIcons name="wifi-alert" size={18} color={Colors.warningText} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.errorNoticeTitle}>Couldn&apos;t load earnings</Text>
+              <Text style={styles.errorNoticeText}>Check your connection and try again.</Text>
+            </View>
+            <TouchableOpacity style={styles.errorNoticeButton} onPress={retryAll} activeOpacity={0.85}>
+              <Text style={styles.errorNoticeButtonText}>Try again</Text>
+            </TouchableOpacity>
+          </View>
+        )}
 
         {loadError && summary && (
           <View style={styles.staleBanner}>
-            <MaterialCommunityIcons name="wifi-alert" size={14} color={Colors.warning} />
+            <MaterialCommunityIcons name="wifi-alert" size={14} color={Colors.warningText} />
             <Text style={styles.staleBannerText}>Connection issue — figures may be outdated</Text>
           </View>
         )}
 
         <View style={styles.periodRow}>
           {(["today", "week", "all"] as const).map((p) => (
-            <TouchableOpacity
+            <PressableScale
               key={p}
+              containerStyle={styles.periodTabSlot}
               style={[styles.periodTab, period === p && styles.periodTabActive]}
               onPress={() => setPeriod(p)}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: period === p }}
             >
               <Text style={[styles.periodTabText, period === p && styles.periodTabTextActive]}>
                 {p === "today" ? "Today" : p === "week" ? "Last 7 Days" : "All Time"}
               </Text>
-            </TouchableOpacity>
+            </PressableScale>
           ))}
         </View>
 
@@ -303,21 +358,31 @@ export default function EarningsScreen() {
             </View>
             <View>
               <Text style={styles.summaryLabel}>
-                {period === "today" ? "Today's Earnings" : period === "week" ? "This Week" : "Total Earnings"}
+                {period === "today" ? "Today's Earnings" : period === "week" ? "Last 7 Days" : "Total Earnings"}
               </Text>
-              <Text style={styles.summaryValue}>{"\u20B9"}{filteredEarnings.toFixed(0)}</Text>
+              {/* Counts up to the figure once it lands (and between periods). */}
+              {totalsUnavailable ? (
+                <Text style={styles.summaryValue}>{unknown}</Text>
+              ) : (
+                <AnimatedNumber style={styles.summaryValue} value={filteredEarnings} format={formatRupees} />
+              )}
             </View>
           </View>
           <View style={styles.summaryDivider} />
           <View style={styles.summaryBottom}>
             <View style={styles.summaryMeta}>
               <MaterialCommunityIcons name="package-variant-closed" size={16} color={Colors.textMuted} />
-              <Text style={styles.summaryMetaText}>{deliveryCount} deliveries</Text>
+              <Text style={styles.summaryMetaText}>
+                {totalsUnavailable
+                  ? `${unknown} deliveries`
+                  : `${deliveryCount} ${deliveryCount === 1 ? "delivery" : "deliveries"}`}
+              </Text>
             </View>
             {payoutKnownCount > 0 && (
               <View style={styles.summaryMeta}>
-                <MaterialCommunityIcons name="trending-up" size={16} color={Colors.success} />
-                <Text style={[styles.summaryMetaText, { color: Colors.success }]}>
+                {/* Neutral: a plain average, not a trend, and green is only for online/delivered/verified/paid. */}
+                <MaterialCommunityIcons name="calculator-variant-outline" size={16} color={Colors.textMuted} />
+                <Text style={styles.summaryMetaText}>
                   Avg {"\u20B9"}{(filteredEarnings / payoutKnownCount).toFixed(0)}/delivery
                 </Text>
               </View>
@@ -332,25 +397,35 @@ export default function EarningsScreen() {
 
         <View style={styles.quickStatsRow}>
           <View style={[styles.quickStat, { backgroundColor: Colors.accentLight }]}>
-            <Text style={[styles.quickStatValue, { color: Colors.accent }]}>{summary?.today.deliveries ?? 0}</Text>
+            <QuickStatValue value={summary?.today.deliveries} color={Colors.accentInk} />
             <Text style={styles.quickStatLabel}>Today</Text>
           </View>
-          <View style={[styles.quickStat, { backgroundColor: Colors.warningLight }]}>
-            <Text style={[styles.quickStatValue, { color: Colors.warning }]}>{summary?.week.deliveries ?? 0}</Text>
-            <Text style={styles.quickStatLabel}>This Week</Text>
+          {/* Neutral, not warning orange: nothing is wrong with this figure. */}
+          <View style={[styles.quickStat, { backgroundColor: Colors.surfaceLight }]}>
+            <QuickStatValue value={summary?.week.deliveries} color={Colors.text} />
+            <Text style={styles.quickStatLabel}>Last 7 Days</Text>
           </View>
           <View style={[styles.quickStat, { backgroundColor: Colors.successLight }]}>
-            <Text style={[styles.quickStatValue, { color: Colors.success }]}>{summary?.all.deliveries ?? 0}</Text>
+            <QuickStatValue value={summary?.all.deliveries} color={Colors.successText} />
             <Text style={styles.quickStatLabel}>Total</Text>
           </View>
         </View>
 
         <Text style={styles.sectionTitle}>Delivery History</Text>
-      </Animated.View>
+      </FadeInView>
+  );
 
+  return (
+    // No top edge: the weather bar draws under the status bar.
+    <SafeAreaView style={styles.safe} edges={["left", "right"]}>
+      <WeatherBar active={isFocused} />
+      <View style={styles.responsiveWrap}>
       <FlatList
         data={filteredOrders}
         keyExtractor={(item) => item.id}
+        ListHeaderComponent={listHeader}
+        // Relative dates and the Today filter re-render when the day moves on.
+        extraData={todayStart}
         contentContainerStyle={styles.list}
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.accent} />
@@ -363,8 +438,10 @@ export default function EarningsScreen() {
             <ActivityIndicator color={Colors.accent} style={{ marginVertical: Spacing.lg }} />
           ) : null
         }
-        renderItem={({ item }) => (
-          <Animated.View style={{ opacity: fadeAnim }}>
+        renderItem={({ item, index }) => (
+          // Keyed by order id: each row fades in once. Only the first 8 are
+          // staggered; rows paged in later start at once instead of waiting.
+          <FadeInView delay={index < 8 ? index * Motion.stagger : 0}>
             <View style={styles.card}>
               <View style={styles.cardRow}>
                 <View style={styles.cardIconWrap}>
@@ -394,25 +471,19 @@ export default function EarningsScreen() {
                 <Text style={styles.date}>{formatOrderDate(earningDate(item).toISOString())}</Text>
               </View>
             </View>
-          </Animated.View>
+          </FadeInView>
         )}
         ListEmptyComponent={
           listPending || (period === "all" && allLoading && allOrders.length === 0) ? (
             <ActivityIndicator color={Colors.accent} style={{ marginTop: Spacing.xl }} />
-          ) : showListError ? (
+          ) : totalsUnavailable && period !== "all" ? null : showListError ? (
             <View style={styles.emptyContainer}>
-              <View style={[styles.emptyIconWrap, { backgroundColor: Colors.warningLight }]}>
-                <MaterialCommunityIcons name="wifi-alert" size={40} color={Colors.warning} />
+              <View style={[styles.emptyIconWrap, styles.emptyIconWarn]}>
+                <MaterialCommunityIcons name="wifi-alert" size={40} color={Colors.warningText} />
               </View>
               <Text style={styles.emptyText}>Couldn&apos;t load earnings</Text>
               <Text style={styles.emptySub}>Check your connection and try again.</Text>
-              <TouchableOpacity
-                style={styles.retryBtn}
-                onPress={() => {
-                  void fetchSummary();
-                  if (period === "all") void loadAllFirstPage(false);
-                }}
-              >
+              <TouchableOpacity style={styles.retryBtn} onPress={retryAll}>
                 <Text style={styles.retryBtnText}>Try Again</Text>
               </TouchableOpacity>
             </View>
@@ -452,14 +523,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     backgroundColor: Colors.bg,
   },
-  header: {
-    color: Colors.text,
-    fontSize: 28,
-    fontWeight: "800",
-    paddingHorizontal: Spacing.lg,
-    paddingTop: Spacing.md,
-    paddingBottom: Spacing.sm,
-  },
   staleBanner: {
     flexDirection: "row",
     alignItems: "center",
@@ -471,7 +534,32 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: BorderRadius.md,
   },
-  staleBannerText: { color: Colors.warning, fontSize: 12, fontWeight: "600", flex: 1 },
+  staleBannerText: { color: Colors.warningText, fontSize: 12, fontWeight: "600", flex: 1 },
+  errorNotice: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: Spacing.sm,
+    backgroundColor: Colors.warningLight,
+    borderWidth: 1,
+    borderColor: Colors.warningBorder,
+    borderRadius: BorderRadius.md,
+    marginHorizontal: Spacing.lg,
+    marginBottom: Spacing.md,
+    padding: Spacing.md,
+  },
+  errorNoticeTitle: { color: Colors.text, fontSize: 14, fontWeight: "700" },
+  errorNoticeText: { color: Colors.textSecondary, fontSize: 12, marginTop: 2 },
+  errorNoticeButton: {
+    minHeight: 40,
+    paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.md,
+    borderWidth: 1.5,
+    borderColor: Colors.accent,
+    backgroundColor: Colors.card,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  errorNoticeButtonText: { color: Colors.accentInk, fontSize: 14, fontWeight: "700" },
 
   periodRow: {
     flexDirection: "row",
@@ -479,21 +567,23 @@ const styles = StyleSheet.create({
     gap: Spacing.sm,
     marginBottom: Spacing.md,
   },
+  periodTabSlot: { flex: 1 },
   periodTab: {
-    flex: 1,
     paddingVertical: 10,
+    minHeight: 44,
+    justifyContent: "center",
     borderRadius: BorderRadius.md,
     borderWidth: 1,
     borderColor: Colors.border,
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
     alignItems: "center",
   },
   periodTabActive: {
     backgroundColor: Colors.accent,
     borderColor: Colors.accent,
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
+    shadowOpacity: 0.12,
     shadowRadius: 6,
     elevation: 4,
   },
@@ -512,9 +602,9 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.lg,
     padding: Spacing.lg,
     borderWidth: 1,
-    borderColor: Colors.accent + "25",
+    borderColor: Colors.accentBorder,
     marginBottom: Spacing.md,
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.08,
     shadowRadius: 12,
@@ -545,6 +635,8 @@ const styles = StyleSheet.create({
     color: Colors.text,
     fontSize: 32,
     fontWeight: "800",
+    // Fixed-width digits so the figure does not wobble while it counts up.
+    fontVariant: ["tabular-nums"],
   },
   summaryDivider: {
     height: 1,
@@ -587,9 +679,11 @@ const styles = StyleSheet.create({
   quickStatValue: {
     fontSize: 22,
     fontWeight: "800",
+    fontVariant: ["tabular-nums"],
   },
   quickStatLabel: {
-    color: Colors.textMuted,
+    // On tinted tiles: textMuted is under 4.5:1 there.
+    color: Colors.textSecondary,
     fontSize: 11,
     fontWeight: "600",
     marginTop: 2,
@@ -604,12 +698,14 @@ const styles = StyleSheet.create({
     marginBottom: Spacing.sm,
     textTransform: "uppercase",
   },
+  // No side padding here: the header (in the list) pads its own rows, so the
+  // cards carry the side margin instead.
   list: {
-    padding: Spacing.lg,
-    paddingTop: 0,
+    paddingBottom: Spacing.lg,
     gap: Spacing.sm,
   },
   card: {
+    marginHorizontal: Spacing.lg,
     backgroundColor: Colors.card,
     borderRadius: BorderRadius.md,
     padding: Spacing.md,
@@ -652,7 +748,7 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   earning: {
-    color: Colors.success,
+    color: Colors.successText,
     fontSize: 16,
     fontWeight: "700",
   },
@@ -680,6 +776,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     marginBottom: Spacing.md,
   },
+  emptyIconWarn: { backgroundColor: Colors.warningLight },
   emptyText: {
     color: Colors.text,
     fontSize: 17,
@@ -690,12 +787,14 @@ const styles = StyleSheet.create({
     fontSize: 13,
     marginTop: 4,
   },
+  // The primary button: white on the gold warning fill was 3:1.
   retryBtn: {
     marginTop: Spacing.md,
-    backgroundColor: Colors.warning,
+    backgroundColor: Colors.accent,
     borderRadius: BorderRadius.md,
     paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.sm,
+    minHeight: 44,
+    justifyContent: "center",
   },
-  retryBtnText: { color: "#fff", fontWeight: "600" },
+  retryBtnText: { color: Colors.accentText, fontWeight: "700" },
 });

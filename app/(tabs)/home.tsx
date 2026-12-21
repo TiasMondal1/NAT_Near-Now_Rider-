@@ -3,59 +3,81 @@ import {
   View,
   Text,
   StyleSheet,
-  Switch,
   TouchableOpacity,
   ActivityIndicator,
   Alert,
   Animated,
-  ScrollView,
   RefreshControl,
   AppState,
   Linking,
   type AppStateStatus,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter, useFocusEffect } from "expo-router";
+import { useFocusEffect } from "expo-router";
+import { useIsFocused } from "@react-navigation/native";
 import * as Location from "expo-location";
 import * as Haptics from "expo-haptics";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../../constants/theme";
+import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH, Motion, Sky } from "../../constants/theme";
+import { SkyButton, SkyPill, WeatherBanner, useWeatherBannerMetrics } from "../../components/weather/WeatherBanner";
+import { refreshWeather } from "../../lib/weather";
+import { useReduceMotion } from "../../lib/motionPrefs";
+import { FadeInView, PressableScale } from "../../components/ui";
 import { formatPhoneForDisplay } from "../../constants/config";
-import { supabase } from "../../lib/supabase";
+import { supabase, uniqueTopicSuffix } from "../../lib/supabase";
 import { useSupportContacts } from "../../lib/supportContacts";
 import { haversineKm, fmtDist } from "../../lib/geo";
-import { apiFetch } from "../../constants/api";
+import { ANSWER_REQUEST, apiFetch, POLL_REQUEST, withTimeout } from "../../constants/api";
 import { getSession } from "../../session";
 import { startBackgroundLocationTracking, stopBackgroundLocationTracking } from "../../lib/backgroundLocationTask";
 import { restoreRiderRealtimeSession } from "../../lib/riderRealtimeAuth";
 import { fetchUnreadNotificationsShared } from "../../lib/unreadNotificationsCache";
 import { useRiderOrderPolling } from "../../lib/useRiderOrderPolling";
+import { useSmartPoll } from "../../lib/useSmartPoll";
+import { fetchRiderProfileShared } from "../../lib/riderVerification";
+import { sendRiderLocation } from "../../lib/locationSender";
+import { ONLINE_RECHECK_MS, onlineToggleProgressText, setRiderOnline, type OnlineToggleStage } from "../../lib/riderOnline";
+import { acceptOutcome } from "../../lib/orderAnswerRules";
 import LocationPermissionModal from "../../components/LocationPermissionModal";
 import { callNumber } from "../../lib/openLink";
+import { openDelivery, openScreen, openTapTarget, resetTo } from "../../lib/navigation";
 import { onDemoOrdersChanged } from "../../lib/devTools";
 import {
-  startOrderRing,
-  stopOrderRing,
   onOfferPush,
   getOrderAlertPermission,
   requestOrderAlertPermission,
   type OrderAlertPermission,
 } from "../../lib/orderRing";
 import { registerForOrderPushes } from "../../lib/pushRegistration";
+import { useOfferRingHandoff } from "../../lib/useOfferRingHandoff";
+import { setOfferCount } from "../../lib/offerBadge";
+import { onPendingOfferTap, takePendingOfferTap } from "../../lib/offerRingAlert";
+import {
+  IGNORED_OFFERS_KEY,
+  OFFER_TAP_TTL_MS,
+  resolveOfferTap,
+  type OfferTap,
+  type RingOffer,
+} from "../../lib/offerAlertRules";
+import { useAlertSetupCard } from "../../lib/alertSetup";
 
 // "Ignore" is a soft, personal, this-device-only dismissal — not a real
 // business-level rejection (other riders still see the offer, and it still
 // re-expires/reassigns server-side on its own timeout). So it belongs in
 // AsyncStorage, not a driver_order_offers status column, which would risk
 // colliding with the real accept/expire/reassign state machine there.
-const IGNORED_OFFERS_KEY = "rider_ignored_offer_ids";
+// IGNORED_OFFERS_KEY (lib/offerAlertRules.ts) is shared with Ignore on the
+// ringing alert, which adds to the same list from the background.
 // The rider's answer to the background-location disclosure
 // (components/LocationPermissionModal.tsx): "accepted" or "declined". _v2
 // because the disclosure was rewritten for Google Play's policy — riders who
 // only saw the old text and never allowed background location see the new
 // one once.
 const LOCATION_DISCLOSURE_KEY = "rider_location_disclosure_v2";
+// Going online sends a fresh GPS fix first. A slow GPS used to hold the
+// toggle spinner with no limit; after this the last known fix is sent instead.
+const GPS_FIX_TIMEOUT_MS = 10_000;
 
 type OfferStoreItem = {
   product_name: string;
@@ -117,7 +139,11 @@ function formatTime(dateStr: string) {
 }
 
 export default function HomeScreen() {
-  const router = useRouter();
+  // The weather banner folds as the list scrolls (components/weather).
+  const scrollY = useRef(new Animated.Value(0)).current;
+  // One native-driven handler for the screen's life (a new one per render re-attaches it).
+  const onScroll = useMemo(() => Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], { useNativeDriver: true }), [scrollY]);
+  const banner = useWeatherBannerMetrics();
   const [isOnline, setIsOnline] = useState(false);
   const [driverStatus, setDriverStatus] = useState<string>("");
   // Mirrors lib/riderVerification.ts's isRiderVerified() precedence
@@ -126,14 +152,23 @@ export default function HomeScreen() {
   // normally kept in lockstep by every known mutation path (admin
   // revoke, demoteRiderIfDocsIncomplete), but this is a second, independent
   // check rather than relying on that always staying true forever. Defaults
-  // true since the whole screen is gated behind `loading` until the first
-  // profile fetch below sets the real value.
+  // true; until the first profile fetch below sets the real value,
+  // driverStatus is "" so canGoOnline is false anyway.
   const [isApproved, setIsApproved] = useState(true);
   const [toggling, setToggling] = useState(false);
   // Synchronous guard, same reason as acceptingRef below: two taps on Go
   // Online in one frame both passed the `toggling` state check and sent the
   // status change twice.
   const togglingRef = useRef(false);
+  // The value being asked for while a toggle runs. isOnline itself changes
+  // only once the server confirms: GPS, the background task and the offers
+  // poll all key on it, and the old optimistic flip ran them (or stopped
+  // them) for a change that then failed.
+  const [pendingOnline, setPendingOnline] = useState<boolean | null>(null);
+  const [toggleStage, setToggleStage] = useState<OnlineToggleStage | null>(null);
+  // Reads the status again a little after an unconfirmed toggle (a change
+  // that lands late). Cleared on unmount.
+  const onlineRecheckRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [offers, setOffers] = useState<Offer[]>([]);
@@ -165,14 +200,22 @@ export default function HomeScreen() {
   const consecutiveActiveOrderFailuresRef = useRef(0);
   const [pollingDegraded, setPollingDegraded] = useState(false);
   const [token, setToken] = useState("");
+  // For the order fetches: an answer for a token that is no longer the
+  // session's (signed out, another rider) is dropped.
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+  // Each offers / active-order fetch takes a number; an answer older than
+  // one already shown is dropped (poll, Realtime, push and accept all fetch,
+  // and a slow early answer could otherwise bring back a dead card).
+  const offersSeqRef = useRef({ next: 0, shown: 0 });
+  const activeSeqRef = useRef({ next: 0, shown: 0 });
   const supportContacts = useSupportContacts(token);
   const [userName, setUserName] = useState("");
   const [driverPos, setDriverPos] = useState<{ lat: number; lng: number } | null>(null);
   const [verifiedBanner, setVerifiedBanner] = useState(false);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const verifiedBannerAnim = useRef(new Animated.Value(0)).current;
-  const statusPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const notificationsPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isFocused = useIsFocused();
 
   const visibleOffers = useMemo(
     () => offers.filter((o) => !ignoredOfferIds.has(o.offer_id)),
@@ -193,10 +236,11 @@ export default function HomeScreen() {
   const realtimeChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
   const statusRealtimeChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
   const pulseAnim = useRef(new Animated.Value(1)).current;
-  const fadeAnim = useRef(new Animated.Value(0)).current;
+  const reduceMotion = useReduceMotion();
 
+  // The online dot breathes; held still with the phone's "Reduce motion" on.
   useEffect(() => {
-    if (isOnline) {
+    if (isOnline && !reduceMotion) {
       const pulse = Animated.loop(
         Animated.sequence([
           Animated.timing(pulseAnim, { toValue: 1.4, duration: 800, useNativeDriver: true }),
@@ -204,13 +248,12 @@ export default function HomeScreen() {
         ])
       );
       pulse.start();
-      return () => pulse.stop();
+      return () => {
+        pulse.stop();
+        pulseAnim.setValue(1);
+      };
     }
-  }, [isOnline, pulseAnim]);
-
-  useEffect(() => {
-    Animated.timing(fadeAnim, { toValue: 1, duration: 400, useNativeDriver: true }).start();
-  }, [fadeAnim]);
+  }, [isOnline, reduceMotion, pulseAnim]);
 
   // Restore this device's previously-ignored offer ids so a dismissed offer
   // doesn't reappear after an app restart (previously this state was
@@ -262,14 +305,10 @@ export default function HomeScreen() {
     }, [fetchUnreadCount])
   );
 
-  useEffect(() => {
-    if (!token) return;
-    fetchUnreadCount();
-    notificationsPollRef.current = setInterval(fetchUnreadCount, 30000);
-    return () => {
-      if (notificationsPollRef.current) clearInterval(notificationsPollRef.current);
-    };
-  }, [token, fetchUnreadCount]);
+  // Badge poll, only while Home is on screen and the app is in the foreground
+  // (the focus effect above fetches on mount, on return and on a new token).
+  // It kept polling under the delivery screen before.
+  useSmartPoll(fetchUnreadCount, { intervalMs: 30_000, enabled: !!token && isFocused });
 
   // Synchronous guard against overlapping calls — requestBackgroundPermissionsAsync
   // routes to the OS Settings app on Android 11+, which backgrounds this app and
@@ -382,16 +421,16 @@ export default function HomeScreen() {
   // nothing ever retried: a healthy-looking "You're Offline" card the rider
   // could do nothing with.
   const [profileError, setProfileError] = useState(false);
-  const fetchProfile = useCallback(async (t: string) => {
+  // Shared with the status poll and the verification gate (one request when
+  // they ask together). `fresh` (pull to refresh, Retry) never reuses an
+  // answer that was already on its way.
+  const fetchProfile = useCallback(async (t: string, fresh = false) => {
     try {
-      const profileRes = await apiFetch<{ success: boolean; profile: { is_online: boolean; status: string; is_approved?: boolean } }>(
-        "/delivery-partner/profile",
-        {},
-        t
-      );
-      setIsOnline(profileRes.profile.is_online);
-      setDriverStatus(profileRes.profile.status ?? "");
-      setIsApproved(profileRes.profile.is_approved !== false);
+      const profile = await fetchRiderProfileShared(t, fresh ? { startedAfter: Date.now() } : undefined);
+      if (!profile) throw new Error("No profile in the answer");
+      setIsOnline(!!profile.is_online);
+      setDriverStatus(profile.status ?? "");
+      setIsApproved(profile.is_approved !== false);
       setProfileError(false);
     } catch {
       setProfileError(true);
@@ -403,14 +442,18 @@ export default function HomeScreen() {
       const session = await getSession();
       if (!session?.token) {
         setLoading(false);
-        router.replace("/phone");
+        resetTo("/phone");
         return;
       }
       setToken(session.token);
       setUserName(session.user?.name || "");
+      // Paint now and let the account status fill in: the whole tab used to
+      // wait on the profile request, after the splash and the tabs gate had
+      // each waited on the network already. The status card says "Checking
+      // your status…" meanwhile, and Go Online stays hidden until it is known.
+      setLoading(false);
 
       await fetchProfile(session.token);
-      setLoading(false);
 
       // The background-location disclosure, shown until the rider answers
       // it — and not at all once "Allow all the time" is already granted.
@@ -433,8 +476,9 @@ export default function HomeScreen() {
       removeLocationWatch(locationSub.current);
       // The offers poll interval is cleared by useRiderOrderPolling's own cleanup.
       if (heartbeatRef.current) clearInterval(heartbeatRef.current);
+      if (onlineRecheckRef.current) clearTimeout(onlineRecheckRef.current);
     };
-  }, [refreshPermissionState, router, fetchProfile]);
+  }, [refreshPermissionState, fetchProfile]);
 
   // Mirrors driverStatus for the realtime handler below, which is set up
   // once per token (not re-subscribed on every status change) and so needs
@@ -482,26 +526,21 @@ export default function HomeScreen() {
   // adding it would stream every location ping (each one writes last_seen).
   // It used to be trusted alone once active, so a suspended rider's app kept
   // showing them active until restarted (B8, near-and-now docs/bug-register-2026-12.md).
-  useEffect(() => {
-    if (!driverStatus || !token) {
-      if (statusPollRef.current) { clearInterval(statusPollRef.current); statusPollRef.current = null; }
-      return;
-    }
-
-    const checkVerification = async () => {
-      try {
-        const profileRes = await apiFetch<{ success: boolean; profile: { is_online: boolean; status: string; is_approved?: boolean } }>(
-          "/delivery-partner/profile", {}, token
-        );
-        applyProfileUpdate(profileRes.profile.status ?? "", profileRes.profile.is_approved);
-      } catch {}
-    };
-
-    statusPollRef.current = setInterval(checkVerification, driverStatus === "active" ? 60_000 : 10_000);
-    return () => {
-      if (statusPollRef.current) { clearInterval(statusPollRef.current); statusPollRef.current = null; }
-    };
-  }, [driverStatus, token, applyProfileUpdate]);
+  //
+  // One request at a time (useSmartPoll skips a tick while the last one
+  // waits), paused in the background, and shared with the verification gate's
+  // profile read when their ticks land together.
+  const checkVerification = useCallback(async () => {
+    if (!token) return;
+    try {
+      const profile = await fetchRiderProfileShared(token);
+      if (profile) applyProfileUpdate(profile.status ?? "", profile.is_approved ?? undefined);
+    } catch {}
+  }, [token, applyProfileUpdate]);
+  useSmartPoll(checkVerification, {
+    intervalMs: driverStatus === "active" ? 60_000 : 10_000,
+    enabled: !!driverStatus && !!token,
+  });
 
   // Realtime: near-instant notice the moment an admin changes this rider's
   // status or approval, whether or not they're currently active — subscribed
@@ -524,7 +563,7 @@ export default function HomeScreen() {
       if (cancelled || !driverUserId) return;
 
       statusRealtimeChannelRef.current = supabase
-        .channel(`rider-status:${driverUserId}`)
+        .channel(`rider-status:${driverUserId}:${uniqueTopicSuffix()}`)
         .on(
           "postgres_changes",
           {
@@ -554,13 +593,9 @@ export default function HomeScreen() {
   // receipt time). See deliveryPartner.controller.ts's updateLocation.
   const sendLocation = useCallback(async (lat: number, lng: number, heading: number | null, speed: number | null, accuracy: number | null, timestamp: number | null) => {
     if (!token) return;
-    try {
-      await apiFetch(
-        "/delivery-partner/location",
-        { method: "POST", body: { latitude: lat, longitude: lng, heading, speed, accuracy, timestamp } },
-        token
-      );
-    } catch {}
+    // One POST open at a time; while it waits a newer fix replaces the queued
+    // one (lib/locationSender.ts). Never rejects.
+    await sendRiderLocation(token, { latitude: lat, longitude: lng, heading, speed, accuracy, timestamp });
   }, [token]);
 
   // Send last known location — used by heartbeat and AppState foreground handler
@@ -642,15 +677,21 @@ export default function HomeScreen() {
 
   const fetchOffers = useCallback(async () => {
     if (!token) return;
+    const seq = ++offersSeqRef.current.next;
     try {
+      // Poll profile: 12 s, no second wait after a timeout (the next cycle
+      // retries), and 30 s on a link that keeps timing out so offers still
+      // arrive on a slow but working network.
       const res = await apiFetch<{ success: boolean; offers: Offer[] }>(
         "/delivery-partner/available-orders",
-        {},
-        token,
-        0   // no retries on polls — fail fast, next cycle will retry
+        { ...POLL_REQUEST },
+        token
       );
       consecutiveOffersFailuresRef.current = 0;
       updatePollingDegraded();
+      // Older than an answer already shown, or for a login that has ended.
+      if (seq < offersSeqRef.current.shown || tokenRef.current !== token) return;
+      offersSeqRef.current.shown = seq;
       if (res.success) {
         setIgnoredOfferIds((prev) => {
           // Prune stale ignored IDs (offers that are no longer in the server
@@ -671,23 +712,30 @@ export default function HomeScreen() {
     }
   }, [token, updatePollingDegraded]);
 
-  const fetchActiveOrder = useCallback(async () => {
-    if (!token) return;
+  // Returns the active order it read (null: none), or undefined when the read
+  // failed: the accept handler decides from it whether a lost accept went through.
+  const fetchActiveOrder = useCallback(async (): Promise<ActiveOrder | null | undefined> => {
+    if (!token) return undefined;
+    const seq = ++activeSeqRef.current.next;
     try {
       const res = await apiFetch<{ success: boolean; orders: ActiveOrder[] }>(
         "/delivery-partner/orders?status=active",
-        {},
-        token,
-        0   // no retries on polls
+        { ...POLL_REQUEST },
+        token
       );
       consecutiveActiveOrderFailuresRef.current = 0;
       updatePollingDegraded();
-      if (res.success) {
-        setActiveOrder(res.orders?.[0] ?? null);
+      if (!res.success) return undefined;
+      const current = res.orders?.[0] ?? null;
+      if (seq >= activeSeqRef.current.shown && tokenRef.current === token) {
+        activeSeqRef.current.shown = seq;
+        setActiveOrder(current);
       }
+      return current;
     } catch {
       consecutiveActiveOrderFailuresRef.current++;
       updatePollingDegraded();
+      return undefined;
     }
   }, [token, updatePollingDegraded]);
 
@@ -702,6 +750,8 @@ export default function HomeScreen() {
   // driver_locations. startBackgroundLocationTracking is a no-op if the
   // rider never granted "Always" — falls back to the pre-existing
   // foreground-only behavior with no crash or extra prompt.
+  // Set from useRiderOrderPolling below (declared later in this component).
+  const refreshOffersRef = useRef<() => void>(() => {});
   useEffect(() => {
     if (!isOnline || !token) {
       stopBackgroundLocationTracking().catch(() => {});
@@ -712,7 +762,9 @@ export default function HomeScreen() {
       if (nextState === 'active') {
         stopBackgroundLocationTracking().catch(() => {});
         sendLastKnownLocation();
-        fetchOffers();
+        // Through the offers poll's guard, so it never opens a second
+        // request next to one the poll has pending.
+        refreshOffersRef.current();
       } else if (nextState === 'background') {
         startBackgroundLocationTracking().catch(() => {});
       }
@@ -723,13 +775,13 @@ export default function HomeScreen() {
       sub.remove();
       stopBackgroundLocationTracking().catch(() => {});
     };
-  }, [isOnline, token, sendLastKnownLocation, fetchOffers]);
+  }, [isOnline, token, sendLastKnownLocation]);
 
   // Active-order + offers polling (lib/useRiderOrderPolling.ts). It used to be
   // one effect here that depended on the activeOrder object, which every poll
   // replaces, so it re-ran and re-fetched after every response.
   const clearOffers = useCallback(() => setOffers([]), []);
-  useRiderOrderPolling({
+  const { refreshOffers, refreshActiveOrder } = useRiderOrderPolling({
     token,
     isOnline,
     activeOrder,
@@ -738,6 +790,7 @@ export default function HomeScreen() {
     clearOffers,
     offersPollRef: pollRef,
   });
+  refreshOffersRef.current = refreshOffers;
 
   // Realtime subscription: fire fetchOffers the instant a new offer row lands
   // in driver_order_offers for this driver — no waiting for the next poll cycle.
@@ -762,7 +815,7 @@ export default function HomeScreen() {
       if (cancelled || !driverId) return;
 
       realtimeChannelRef.current = supabase
-        .channel(`offers:${driverId}`)
+        .channel(`offers:${driverId}:${uniqueTopicSuffix()}`)
         .on(
           "postgres_changes",
           {
@@ -806,15 +859,23 @@ export default function HomeScreen() {
   }, [isOnline, token, fetchOffers, hasActiveOrder]);
 
   // Developer tools (lib/devTools.ts): a demo order has no Realtime row to
-  // announce it, so refetch the moment one appears, is accepted or ends.
-  // The listener is never called in a production build.
+  // announce it, so refetch the moment one appears, is accepted or ends
+  // (answered by the demo interceptor, no network). The tools' "Refresh"
+  // sends real requests, so it goes through the polls' guards: no second
+  // request next to a pending poll whose older answer could land last. Fires
+  // only while the tools are unlocked on this phone.
   useEffect(
     () =>
-      onDemoOrdersChanged(() => {
+      onDemoOrdersChanged((change) => {
+        if (change === "refresh") {
+          refreshActiveOrder();
+          if (isOnline) refreshOffersRef.current();
+          return;
+        }
         fetchActiveOrder();
         if (isOnline) fetchOffers();
       }),
-    [isOnline, fetchOffers, fetchActiveOrder]
+    [isOnline, fetchOffers, fetchActiveOrder, refreshActiveOrder]
   );
 
   // A request's push landed while the app is open: show it now.
@@ -824,16 +885,74 @@ export default function HomeScreen() {
   // waiting until the rider accepts or ignores it, or it is taken or expires.
   // It stops the instant Accept is tapped rather than when the server
   // answers; if accepting fails and the request is still there, it resumes.
+  // On screen that is the in-app ring; off screen (phone locked, another
+  // app) the ringing notification on the lock screen, handed over by
+  // lib/useOfferRingHandoff.ts.
   const shouldRing = isOnline && !hasActiveOrder && visibleOffers.length > 0 && !accepting;
+  const ringOffers = useMemo<RingOffer[]>(() => {
+    if (!shouldRing) return [];
+    return visibleOffers.map((o) => {
+      const first = o.stores?.[0];
+      return {
+        offer_id: o.offer_id,
+        order_id: o.order_id,
+        order_code: o.order_code,
+        total_amount: o.total_amount,
+        store_count: o.store_count,
+        stores: o.stores,
+        distance:
+          driverPos && first ? fmtDist(haversineKm(driverPos.lat, driverPos.lng, first.latitude, first.longitude)) : null,
+      };
+    });
+  }, [shouldRing, visibleOffers, driverPos]);
+  useOfferRingHandoff(ringOffers);
+
+  // The Home tab's badge: Home keeps ringing under the other tabs, and they
+  // said nothing about why (lib/offerBadge.ts).
   useEffect(() => {
-    if (!shouldRing) return;
-    startOrderRing();
-    return stopOrderRing;
-  }, [shouldRing]);
+    setOfferCount(ringOffers.length);
+  }, [ringOffers.length]);
+  useEffect(() => () => setOfferCount(0), []);
+
+  // Offers that left the server list after they were seen (answered, taken,
+  // expired, or the rider went offline): an Accept tapped on the ring for one
+  // of them is dropped at once instead of waiting out its 90 s.
+  const seenOfferIdsRef = useRef(new Set<string>());
+  const goneOfferIdsRef = useRef(new Set<string>());
+  useEffect(() => {
+    const current = new Set(offers.map((o) => o.offer_id));
+    seenOfferIdsRef.current.forEach((id) => {
+      if (!current.has(id)) goneOfferIdsRef.current.add(id);
+    });
+    seenOfferIdsRef.current = current;
+  }, [offers]);
+
+  // A press on the ringing alert (lib/offerRingAlert.ts). Ignore hides that
+  // offer here as well (the alert already saved it); a tap or Accept brings
+  // Home forward, where the request is, and Accept is applied below to the
+  // offer that rang, never to another one.
+  const [offerTap, setOfferTap] = useState<OfferTap | null>(null);
+  useEffect(() => {
+    const pull = () => {
+      const tap = takePendingOfferTap();
+      if (!tap) return;
+      if (tap.action === "ignore") {
+        const id = tap.offerId;
+        if (id) setIgnoredOfferIds((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+        return;
+      }
+      openTapTarget({ kind: "home" });
+      setOfferTap(tap);
+    };
+    pull();
+    return onPendingOfferTap(pull);
+  }, []);
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await Promise.all([fetchOffers(), fetchActiveOrder(), token ? fetchProfile(token) : Promise.resolve()]);
+    // Not awaited: a slow weather service must not hold the spinner (or the offers) up.
+    void refreshWeather(true);
+    await Promise.all([fetchOffers(), fetchActiveOrder(), token ? fetchProfile(token, true) : Promise.resolve()]);
     setRefreshing(false);
   };
 
@@ -861,81 +980,159 @@ export default function HomeScreen() {
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     togglingRef.current = true;
-    setIsOnline(value);
+    if (onlineRecheckRef.current) {
+      clearTimeout(onlineRecheckRef.current);
+      onlineRecheckRef.current = null;
+    }
+    setPendingOnline(value);
+    setToggleStage(null);
     setToggling(true);
     try {
-      await apiFetch("/delivery-partner/status", { method: "PATCH", body: { is_online: value } }, token, 0);
-      if (value) {
-        // Send current location immediately so the dispatch algorithm can see the rider.
-        // Fall back to last known position if getCurrentPositionAsync fails (GPS off, etc.)
-        try {
-          const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-          setDriverPos({ lat: loc.coords.latitude, lng: loc.coords.longitude });
-          await sendLocation(loc.coords.latitude, loc.coords.longitude, loc.coords.heading ?? null, loc.coords.speed ?? null, loc.coords.accuracy ?? null, loc.timestamp ?? null);
-        } catch {
-          await sendLastKnownLocation();
+      // Bounded attempts, then a read-back of the real status
+      // (lib/riderOnlineRules.ts): about 27 s at worst, with progress text.
+      const result = await setRiderOnline({ isOnline: value, token, onProgress: setToggleStage });
+      if (result.ok) {
+        setIsOnline(result.isOnline);
+        if (value) {
+          // Send current location immediately so the dispatch algorithm can see the rider.
+          // Fall back to last known position if getCurrentPositionAsync fails (GPS off, etc.)
+          try {
+            const loc = await withTimeout(
+              Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+              GPS_FIX_TIMEOUT_MS
+            );
+            setDriverPos({ lat: loc.coords.latitude, lng: loc.coords.longitude });
+            await sendLocation(loc.coords.latitude, loc.coords.longitude, loc.coords.heading ?? null, loc.coords.speed ?? null, loc.coords.accuracy ?? null, loc.timestamp ?? null);
+          } catch {
+            await sendLastKnownLocation();
+          }
+          fetchOffers();
+          fetchActiveOrder();
         }
-        fetchOffers();
-        fetchActiveOrder();
+        return;
       }
-    } catch {
-      setIsOnline(!value);
+      // Show the status the server confirmed (not blindly the old one), and
+      // say what happened: the switch used to flip back with only a buzz.
+      if (result.isOnline !== null) setIsOnline(result.isOnline);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      Alert.alert(value ? "Couldn't go online" : "Couldn't go offline", result.message);
+      if (!result.refused) {
+        // The change may still land after the read-back: look again shortly.
+        const t = token;
+        onlineRecheckRef.current = setTimeout(() => {
+          onlineRecheckRef.current = null;
+          if (!togglingRef.current) void fetchProfile(t, true);
+        }, ONLINE_RECHECK_MS);
+      }
     } finally {
       togglingRef.current = false;
       setToggling(false);
+      setPendingOnline(null);
+      setToggleStage(null);
     }
   };
 
-  const handleAcceptOffer = async (offerId: string) => {
+  const handleAcceptOffer = async (offer: Offer) => {
+    const offerId = offer.offer_id;
     if (acceptingRef.current) return;
     acceptingRef.current = true;
-    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    // A tap buzz only; the success buzz waits for the server's yes (it used
+    // to fire before the request, even for an accept that then failed).
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     setAccepting(offerId);
+    const openAccepted = (orderId: string) => {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setOffers([]);
+      openDelivery(orderId);
+    };
     try {
       const res = await apiFetch<{ result: string; order_id?: string }>(
         `/delivery-partner/offers/${offerId}/accept`,
-        { method: "POST" },
+        // Never re-sent; slow-link mode so a slow link still gets the answer.
+        { method: "POST", ...ANSWER_REQUEST },
         token
       );
       if (res.result === "accepted" && res.order_id) {
         await fetchActiveOrder();
-        setOffers([]);
-        router.push({ pathname: "/delivery/[orderId]", params: { orderId: res.order_id } });
+        openAccepted(res.order_id);
       }
     } catch (err: any) {
       // apiFetch throws (not returns) on any non-2xx response, with the
       // backend's JSON body spread onto the thrown Error — so the
       // "already_taken"/"driver_not_eligible" cases the backend returns as
-      // 409/403 (deliveryPartner.controller.ts's acceptOffer) never reached
-      // the `res.result === "already_taken"` check above, which only ever
-      // saw a 2xx success body. Every "someone else took it first" race —
-      // the single most likely failure during a live order-offer race —
-      // fell into a bare catch showing a generic "Failed to accept order"
-      // instead of the message this code was written to show.
-      if (err?.result === "already_taken") {
+      // 409/403 (deliveryPartner.controller.ts's acceptOffer) arrive here.
+      //
+      // Before any "failed" or "Too slow!", read the active order back: an
+      // accept whose answer was lost may have gone through (the server keeps
+      // working after the app stops waiting), and a repeat tap for it is
+      // refused as already_taken / driver_not_eligible. One extra GET, on
+      // failure only (lib/orderAnswerRules.ts).
+      const current = await fetchActiveOrder();
+      const outcome = acceptOutcome(err, current === undefined ? undefined : current?.id ?? null, offer.order_id);
+      if (outcome === "accepted") {
+        openAccepted(offer.order_id);
+        return;
+      }
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      if (outcome === "taken") {
         Alert.alert("Too slow!", "Another driver accepted this order first.");
-        await fetchOffers();
-      } else if (err?.result === "driver_not_eligible") {
+      } else if (outcome === "not_eligible") {
         Alert.alert("Can't accept", err?.error || "Go online to accept orders.");
-        await fetchOffers();
-      } else if (err?.result === "order_not_available" || err?.result === "offer_not_found") {
+      } else if (outcome === "gone") {
         // Order was cancelled (or the offer otherwise expired) after it was
         // broadcast to this rider — driver_order_offers has no guaranteed
         // cleanup on cancellation, so the card can still be sitting on
-        // screen. Refetch so it actually disappears instead of staying
-        // pinned as a permanently-unacceptable "available" order.
+        // screen. The refetch below makes it actually disappear.
         Alert.alert("Order unavailable", err?.error || "This order is no longer available.");
-        await fetchOffers();
+      } else if (outcome === "unsure") {
+        Alert.alert(
+          "Couldn't confirm",
+          `Couldn't confirm order #${offer.order_code} was accepted. If it is still shown here, tap Accept again.`
+        );
       } else {
-        Alert.alert("Error", "Failed to accept order. Please try again.");
+        const status = typeof err?.status === "number" ? err.status : 0;
+        Alert.alert(
+          "Couldn't accept",
+          status >= 400 && status < 500 && err?.error ? err.error : "Failed to accept order. Please try again."
+        );
       }
+      // Every failure refreshes the list, so a dead card does not stay up.
+      await fetchOffers();
     } finally {
       acceptingRef.current = false;
       setAccepting(null);
     }
   };
 
+  // Accept tapped on the ringing alert: sent once its offer is on Home, with
+  // the same guards and answers as the Accept button. Waits (up to
+  // OFFER_TAP_TTL_MS) while the offers load after the app opened.
+  const handleAcceptOfferRef = useRef(handleAcceptOffer);
+  handleAcceptOfferRef.current = handleAcceptOffer;
+  useEffect(() => {
+    if (!offerTap || accepting) return;
+    const decision = resolveOfferTap(offerTap, offers, goneOfferIdsRef.current);
+    if (decision.kind === "wait") {
+      const tap = offerTap;
+      const timer = setTimeout(
+        () => setOfferTap((cur) => (cur === tap ? { ...tap } : cur)),
+        Math.max(0, tap.at + OFFER_TAP_TTL_MS - Date.now()) + 50
+      );
+      return () => clearTimeout(timer);
+    }
+    setOfferTap(null);
+    if (decision.kind === "drop") {
+      if (decision.reason === "gone" || decision.reason === "expired") {
+        Alert.alert("Request no longer available", "Another rider took this order, or it was cancelled.");
+      }
+      return;
+    }
+    if (hasActiveOrder) return;
+    void handleAcceptOfferRef.current(decision.offer);
+  }, [offerTap, offers, accepting, hasActiveOrder]);
+
+  const alertSetupCard = useAlertSetupCard();
+  const statusText = toggling ? (pendingOnline ? "Going online…" : "Going offline…") : isOnline ? "Online" : "Offline";
 
   if (loading) {
     return (
@@ -952,28 +1149,43 @@ export default function HomeScreen() {
         onAllow={handleLocationModalAllow}
         onDecline={handleLocationModalDecline}
       />
-      <SafeAreaView style={styles.safe}>
-      <Animated.View style={[styles.content, { opacity: fadeAnim }]}>
-        <View style={styles.header}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.greetingSub}>
-              {new Date().getHours() < 12
-                ? "Good morning"
-                : new Date().getHours() < 17
-                ? "Good afternoon"
-                : "Good evening"}
-            </Text>
-            <Text style={styles.greeting}>
-              {userName ? userName.split(" ")[0] : "Partner"}
-            </Text>
-          </View>
-          <View style={styles.headerRight}>
-            <TouchableOpacity
-              style={styles.bellBtn}
-              onPress={() => router.push("/notifications")}
-              activeOpacity={0.7}
+      {/* No top edge: the sky draws under the status bar, and the list
+          scrolls under the banner, which folds to its weather strip. The bell
+          and the online status sit on the sky. The header Switch is gone: the
+          status card's Go Online / Go Offline buttons are the one control (it
+          duplicated them, and its 125dp row clipped the name at 360dp). */}
+      <SafeAreaView style={styles.safe} edges={["left", "right"]}>
+      <WeatherBanner
+        point={driverPos ? { latitude: driverPos.lat, longitude: driverPos.lng } : null}
+        name={userName ? userName.split(" ")[0] : "Partner"}
+        scrollY={scrollY}
+        active={isFocused}
+        actions={
+          <>
+            <SkyPill accessibilityLabel={`Status: ${statusText}`}>
+              {toggling ? (
+                <ActivityIndicator size="small" color={Sky.text} style={styles.statusSpinner} />
+              ) : (
+                <Animated.View
+                  style={[
+                    styles.statusDot,
+                    {
+                      backgroundColor: isOnline ? Sky.online : Sky.offline,
+                      transform: [{ scale: isOnline ? pulseAnim : 1 }],
+                    },
+                  ]}
+                />
+              )}
+              <Text style={styles.skyStatusLabel} numberOfLines={1}>
+                {statusText}
+              </Text>
+            </SkyPill>
+            <SkyButton
+              // navigate with a tap guard: a double tap pushed two Inboxes.
+              onPress={() => openScreen("/notifications")}
+              accessibilityLabel={unreadNotifications > 0 ? `Notifications, ${unreadNotifications} unread` : "Notifications"}
             >
-              <MaterialCommunityIcons name="bell-outline" size={22} color={Colors.textMuted} />
+              <MaterialCommunityIcons name="bell-outline" size={22} color={Sky.text} />
               {unreadNotifications > 0 && (
                 <View style={styles.bellBadge}>
                   <Text style={styles.bellBadgeText}>
@@ -981,88 +1193,126 @@ export default function HomeScreen() {
                   </Text>
                 </View>
               )}
-            </TouchableOpacity>
-            <View style={styles.statusChip}>
-              {toggling ? (
-                <ActivityIndicator size="small" color={Colors.textMuted} style={{ width: 8, height: 8 }} />
-              ) : (
-                <Animated.View
-                  style={[
-                    styles.statusDot,
-                    {
-                      backgroundColor: isOnline ? Colors.online : Colors.offline,
-                      transform: [{ scale: isOnline ? pulseAnim : 1 }],
-                    },
-                  ]}
-                />
-              )}
-              <Text style={[styles.statusLabel, { color: toggling ? Colors.textMuted : isOnline ? Colors.online : Colors.offline }]}>
-                {toggling ? (isOnline ? "Going online…" : "Going offline…") : isOnline ? "Online" : "Offline"}
-              </Text>
-            </View>
-            <Switch
-              value={isOnline}
-              onValueChange={handleToggle}
-              disabled={toggling || (!isOnline && !canGoOnline)}
-              trackColor={{ false: Colors.border, true: Colors.accentLight }}
-              thumbColor={toggling || (!isOnline && !canGoOnline) ? Colors.textMuted : isOnline ? Colors.accent : Colors.textMuted}
-            />
-          </View>
-        </View>
-
-        <ScrollView
+            </SkyButton>
+          </>
+        }
+      />
+      <View style={styles.content}>
+        <Animated.ScrollView
           style={styles.scroll}
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.scrollContent, { paddingTop: banner.height + Spacing.md }]}
           showsVerticalScrollIndicator={false}
+          // Native-driven: folding the banner costs the JS thread nothing.
+          onScroll={onScroll}
+          scrollEventThrottle={16}
+          // Settles with the banner open or folded, never half way; past the
+          // fold the list scrolls freely.
+          snapToOffsets={[0, banner.collapse]}
+          snapToEnd={false}
           refreshControl={
-            <RefreshControl refreshing={refreshing} onRefresh={handleRefresh} tintColor={Colors.accent} />
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={handleRefresh}
+              tintColor={Colors.accent}
+              colors={[Colors.accent]}
+              // Android: the spinner appears below the banner, not behind it.
+              progressViewOffset={banner.height}
+            />
           }
         >
           {profileError && !driverStatus && (
-            <TouchableOpacity
-              style={styles.profileErrorBanner}
-              onPress={() => token && fetchProfile(token)}
-              activeOpacity={0.8}
-            >
-              <MaterialCommunityIcons name="wifi-alert" size={18} color={Colors.accent} />
-              <Text style={styles.profileErrorText}>
-                Couldn&apos;t load your account status. Tap to retry.
-              </Text>
-            </TouchableOpacity>
+            <FadeInView>
+              <TouchableOpacity
+                style={styles.profileErrorBanner}
+                onPress={() => token && fetchProfile(token, true)}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+              >
+                <MaterialCommunityIcons name="wifi-alert" size={18} color={Colors.warningText} />
+                <Text style={styles.profileErrorText}>
+                  Couldn&apos;t load your account status. Tap to retry.
+                </Text>
+              </TouchableOpacity>
+            </FadeInView>
           )}
           {alertPermission && !alertPermission.granted && (
+            <FadeInView>
             <TouchableOpacity
               style={styles.profileErrorBanner}
               onPress={handleEnableAlerts}
               activeOpacity={0.8}
               accessibilityRole="button"
             >
-              <MaterialCommunityIcons name="bell-off-outline" size={18} color={Colors.accent} />
+              <MaterialCommunityIcons name="bell-off-outline" size={18} color={Colors.warningText} />
               <Text style={styles.profileErrorText}>
                 Notifications are off, so you won&apos;t hear order requests when the app is closed. Tap to turn on.
               </Text>
             </TouchableOpacity>
+            </FadeInView>
+          )}
+          {alertSetupCard.show && alertPermission?.granted !== false && (
+            <FadeInView style={styles.profileErrorBanner}>
+              <TouchableOpacity
+                style={styles.alertSetupMain}
+                onPress={() => openScreen("/alert-setup")}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+              >
+                <MaterialCommunityIcons name="cellphone-cog" size={18} color={Colors.warningText} />
+                <Text style={styles.profileErrorText}>
+                  Set up order alerts so requests ring on the lock screen ({alertSetupCard.missing} phone setting
+                  {alertSetupCard.missing === 1 ? "" : "s"} to check). Tap to fix.
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={alertSetupCard.dismiss}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                accessibilityRole="button"
+                accessibilityLabel="Hide order alert setup"
+              >
+                <MaterialCommunityIcons name="close" size={18} color={Colors.warningText} />
+              </TouchableOpacity>
+            </FadeInView>
           )}
           {isOnline && backgroundLocationGranted === false && (
+            <FadeInView>
             <TouchableOpacity
               style={styles.profileErrorBanner}
               onPress={() => setShowLocationPermissionModal(true)}
               activeOpacity={0.8}
               accessibilityRole="button"
             >
-              <MaterialCommunityIcons name="map-marker-off-outline" size={18} color={Colors.accent} />
+              <MaterialCommunityIcons name="map-marker-off-outline" size={18} color={Colors.warningText} />
               <Text style={styles.profileErrorText}>
                 Your location stops updating when the app is closed. Tap to allow it during deliveries.
               </Text>
             </TouchableOpacity>
+            </FadeInView>
           )}
+          <FadeInView delay={Motion.stagger}>
           {isOnline && !activeOrder && visibleOffers.length > 0 ? (
             <View style={styles.bannerCompact}>
               <Animated.View style={[styles.statusDot, { backgroundColor: Colors.online, transform: [{ scale: pulseAnim }] }]} />
-              <Text style={styles.bannerCompactText}>
+              <Text style={[styles.bannerCompactText, { flex: 1 }]}>
                 {visibleOffers.length} order request
                 {visibleOffers.length !== 1 ? "s" : ""} available
               </Text>
+              {/* The header Switch used to be the only way offline while
+                  requests showed here; it moved off Home's header. */}
+              <TouchableOpacity
+                onPress={() => handleToggle(false)}
+                disabled={toggling}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                style={[styles.compactOfflineBtn, toggling && { opacity: 0.5 }]}
+                accessibilityRole="button"
+                accessibilityState={{ busy: toggling, disabled: toggling }}
+              >
+                {toggling ? (
+                  <ActivityIndicator size="small" color={Colors.offline} />
+                ) : (
+                  <Text style={styles.goOfflineBtnText}>Go Offline</Text>
+                )}
+              </TouchableOpacity>
             </View>
           ) : (
             <View style={[styles.statusBanner, isOnline ? styles.bannerOnline : styles.bannerOffline]}>
@@ -1070,28 +1320,34 @@ export default function HomeScreen() {
                 <MaterialCommunityIcons
                   name={isOnline ? "truck-fast" : "power-standby"}
                   size={28}
-                  color={isOnline ? Colors.accent : Colors.textMuted}
+                  color={isOnline ? Colors.success : Colors.textMuted}
                 />
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={styles.bannerTitle}>{isOnline ? "You're Online" : "You're Offline"}</Text>
                 <Text style={styles.bannerSubtext}>
-                  {isOnline ? "Waiting for orders..." : "Go online to receive orders"}
+                  {toggling && toggleStage
+                    ? onlineToggleProgressText(toggleStage)
+                    : !driverStatus && !profileError
+                    ? "Checking your status…"
+                    : isOnline
+                    ? "Waiting for orders..."
+                    : "Go online to receive orders"}
                 </Text>
               </View>
               {!isOnline && canGoOnline && (
-                <TouchableOpacity
+                <PressableScale
                   style={[styles.goOnlineBtn, toggling && { opacity: 0.5 }]}
                   onPress={() => handleToggle(true)}
                   disabled={toggling}
-                  activeOpacity={0.8}
+                  accessibilityState={{ busy: toggling, disabled: toggling }}
                 >
                   {toggling ? (
                     <ActivityIndicator size="small" color={Colors.accentText} />
                   ) : (
                     <Text style={styles.goOnlineBtnText}>Go Online</Text>
                   )}
-                </TouchableOpacity>
+                </PressableScale>
               )}
               {/* Previously only the top-right Switch could take a rider offline
                   while online — no explicit "Go Offline" action existed, unlike
@@ -1112,11 +1368,12 @@ export default function HomeScreen() {
               )}
             </View>
           )}
+          </FadeInView>
 
           {/* Shown when status flips to active — either newly verified or reinstated after suspension */}
           {verifiedBanner && (
             <Animated.View style={[styles.verifiedBanner, { opacity: verifiedBannerAnim }]}>
-              <MaterialCommunityIcons name="check-circle" size={20} color="#fff" />
+              <MaterialCommunityIcons name="check-circle" size={20} color={Colors.accentText} />
               <Text style={styles.verifiedBannerText}>
                 Your account is active! You can now go online.
               </Text>
@@ -1125,17 +1382,17 @@ export default function HomeScreen() {
 
           {/* Non-active status warning */}
           {driverStatus && driverStatus !== "active" && (
-            <View style={styles.statusWarning}>
+            <View style={[styles.statusWarning, driverStatus === "pending_verification" && styles.statusPending]}>
               <MaterialCommunityIcons
                 name={driverStatus === "pending_verification" ? "clock-outline" : "alert-circle-outline"}
                 size={20}
-                color={Colors.danger}
+                color={driverStatus === "pending_verification" ? Colors.warningText : Colors.dangerText}
               />
               <View style={{ flex: 1 }}>
                 {driverStatus === "pending_verification" ? (
                   <>
-                    <Text style={styles.statusWarningText}>
-                      Your account is pending verification. Please connect to admin to get verified.
+                    <Text style={[styles.statusWarningText, styles.statusPendingText]}>
+                      Your account is waiting for approval. Call support if it&apos;s taking long.
                     </Text>
                     <View style={{ gap: 6, marginTop: 8 }}>
                       {supportContacts.map((admin) => (
@@ -1168,10 +1425,11 @@ export default function HomeScreen() {
 
           {/* Active order resumption card */}
           {activeOrder && (
-            <TouchableOpacity
+            <FadeInView delay={Motion.stagger * 2}>
+            <PressableScale
               style={styles.activeCard}
-              onPress={() => router.push({ pathname: "/delivery/[orderId]", params: { orderId: activeOrder.id } })}
-              activeOpacity={0.85}
+              onPress={() => openDelivery(activeOrder.id)}
+              accessibilityLabel={`Active delivery #${activeOrder.order_code}. Open`}
             >
               <View style={styles.activeCardInner}>
                 <View style={styles.activeCardRow}>
@@ -1187,13 +1445,14 @@ export default function HomeScreen() {
                   </View>
                 </View>
               </View>
-            </TouchableOpacity>
+            </PressableScale>
+            </FadeInView>
           )}
 
           {/* Offer cards */}
           {isOnline && !activeOrder && visibleOffers.length > 0 && (
             <>
-              {visibleOffers.map((offer) => {
+              {visibleOffers.map((offer, offerIndex) => {
                 // A malformed/partial offer (e.g. a store deactivated after
                 // the offer was created but before it expired) previously
                 // crashed the whole Home screen — the one screen an online
@@ -1215,9 +1474,14 @@ export default function HomeScreen() {
                 const totalItems = stores.reduce((sum, s) => sum + (s.item_count ?? s.items?.length ?? 0), 0);
 
                 return (
-                  <View key={offer.offer_id} style={styles.offerCard}>
+                  <FadeInView key={offer.offer_id} delay={Math.min(offerIndex, 3) * Motion.stagger} style={styles.offerCard}>
+                    {/* Code and amount only: with the chips in this row the
+                        code wrapped at the hyphen on a 360dp phone. */}
                     <View style={styles.offerHeader}>
-                      <Text style={styles.offerCode}>#{offer.order_code}</Text>
+                      <Text style={styles.offerCode} numberOfLines={1}>#{offer.order_code}</Text>
+                      <Text style={styles.offerAmount}>₹{offer.total_amount}</Text>
+                    </View>
+                    <View style={styles.offerBadgeRow}>
                       <View style={styles.offerStoreBadge}>
                         <Text style={styles.offerStoreBadgeText}>
                           {offer.store_count} store{offer.store_count !== 1 ? "s" : ""}
@@ -1230,7 +1494,6 @@ export default function HomeScreen() {
                           </Text>
                         </View>
                       )}
-                      <Text style={styles.offerAmount}>₹{offer.total_amount}</Text>
                     </View>
 
                     {(d2store || d2cust) && (
@@ -1321,11 +1584,12 @@ export default function HomeScreen() {
                       >
                         <Text style={styles.ignoreBtnText}>Ignore</Text>
                       </TouchableOpacity>
-                      <TouchableOpacity
+                      <PressableScale
+                        containerStyle={styles.acceptBtnSlot}
                         style={[styles.acceptBtn, accepting === offer.offer_id && styles.acceptBtnDisabled]}
-                        onPress={() => handleAcceptOffer(offer.offer_id)}
+                        onPress={() => handleAcceptOffer(offer)}
                         disabled={!!accepting}
-                        activeOpacity={0.7}
+                        accessibilityState={{ busy: accepting === offer.offer_id, disabled: !!accepting }}
                       >
                         {accepting === offer.offer_id ? (
                           <ActivityIndicator color={Colors.accentText} />
@@ -1335,13 +1599,14 @@ export default function HomeScreen() {
                             <Text style={styles.acceptBtnText}>Accept</Text>
                           </>
                         )}
-                      </TouchableOpacity>
+                      </PressableScale>
                     </View>
 
                     <Text style={styles.offerTime}>
-                      Received {formatTime(offer.placed_at)} · First to accept wins
+                      {/* placed_at is when the customer ordered, not when this offer arrived. */}
+                      Placed {formatTime(offer.placed_at)} · First to accept wins
                     </Text>
-                  </View>
+                  </FadeInView>
                 );
               })}
             </>
@@ -1350,8 +1615,8 @@ export default function HomeScreen() {
           {isOnline && !activeOrder && visibleOffers.length === 0 && (
             pollingDegraded ? (
               <View style={styles.emptyState}>
-                <View style={[styles.emptyIconWrap, { backgroundColor: Colors.warningLight }]}>
-                  <MaterialCommunityIcons name="wifi-alert" size={40} color={Colors.warning} />
+                <View style={[styles.emptyIconWrap, styles.emptyIconWarn]}>
+                  <MaterialCommunityIcons name="wifi-alert" size={40} color={Colors.warningText} />
                 </View>
                 <Text style={styles.emptyTitle}>Having trouble reaching the server</Text>
                 <Text style={styles.emptySub}>We&apos;ll keep retrying — check your connection if this doesn&apos;t clear up</Text>
@@ -1368,8 +1633,8 @@ export default function HomeScreen() {
           )}
 
           <View style={{ height: 20 }} />
-        </ScrollView>
-      </Animated.View>
+        </Animated.ScrollView>
+      </View>
       </SafeAreaView>
     </>
   );
@@ -1380,46 +1645,22 @@ const styles = StyleSheet.create({
   loadingContainer: { flex: 1, backgroundColor: Colors.bg, alignItems: "center", justifyContent: "center" },
   content: { flex: 1, width: "100%", maxWidth: MAX_CONTENT_WIDTH, alignSelf: "center" },
 
-  header: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.md,
-    paddingBottom: Spacing.md + 4,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.border,
-  },
-  greetingSub: { color: Colors.textMuted, fontSize: 13, fontWeight: "500", marginBottom: 2 },
-  greeting: { color: Colors.text, fontSize: 22, fontWeight: "800" },
-  headerRight: { flexDirection: "row", alignItems: "center", gap: Spacing.sm },
-  bellBtn: { width: 36, height: 36, alignItems: "center", justifyContent: "center" },
+  statusSpinner: { width: 8, height: 8 },
   bellBadge: {
     position: "absolute",
-    top: 2,
-    right: 2,
+    top: 4,
+    right: 4,
     minWidth: 16,
     height: 16,
     borderRadius: 8,
-    backgroundColor: Colors.danger,
+    backgroundColor: Colors.dangerStrong,
     alignItems: "center",
     justifyContent: "center",
     paddingHorizontal: 3,
   },
-  bellBadgeText: { color: "#fff", fontSize: 9, fontWeight: "700" },
-  statusChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    backgroundColor: Colors.surface,
-    borderRadius: BorderRadius.round,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderColor: Colors.border,
-  },
+  bellBadgeText: { color: Colors.accentText, fontSize: 9, fontWeight: "700" },
   statusDot: { width: 8, height: 8, borderRadius: 4 },
-  statusLabel: { fontSize: 12, fontWeight: "600" },
+  skyStatusLabel: { color: Sky.text, fontSize: 12, fontWeight: "700" },
 
   scroll: { flex: 1 },
   scrollContent: { padding: Spacing.lg, gap: Spacing.md },
@@ -1431,10 +1672,11 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.lg,
     gap: Spacing.md,
   },
-  bannerOnline: { backgroundColor: Colors.accentLight, borderWidth: 1, borderColor: Colors.accent + "30" },
+  // Online is a positive state: green, never the saffron brand colour.
+  bannerOnline: { backgroundColor: Colors.successLight, borderWidth: 1, borderColor: Colors.successBorder },
   bannerOffline: { backgroundColor: Colors.surface, borderWidth: 1, borderColor: Colors.border },
   bannerIcon: { width: 52, height: 52, borderRadius: 26, alignItems: "center", justifyContent: "center" },
-  bannerIconOnline: { backgroundColor: Colors.bg },
+  bannerIconOnline: { backgroundColor: Colors.card },
   bannerIconOffline: { backgroundColor: Colors.surfaceLight },
   bannerTitle: { color: Colors.text, fontSize: 16, fontWeight: "700" },
   bannerSubtext: { color: Colors.textSecondary, fontSize: 13, marginTop: 2 },
@@ -1443,9 +1685,11 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
     paddingHorizontal: Spacing.md,
     paddingVertical: 10,
-    shadowColor: Colors.accent,
+    minHeight: 44,
+    justifyContent: "center",
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
+    shadowOpacity: 0.15,
     shadowRadius: 6,
     elevation: 3,
   },
@@ -1457,14 +1701,16 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
     paddingHorizontal: Spacing.md,
     paddingVertical: 10,
+    minHeight: 44,
+    justifyContent: "center",
   },
-  goOfflineBtnText: { color: Colors.offline, fontSize: 13, fontWeight: "700" },
+  goOfflineBtnText: { color: Colors.dangerText, fontSize: 13, fontWeight: "700" },
 
   activeCard: {
     backgroundColor: Colors.card,
     borderRadius: BorderRadius.xl,
     borderWidth: 1,
-    borderColor: Colors.accent + "30",
+    borderColor: Colors.accentBorder,
     overflow: "hidden",
     shadowColor: Colors.shadow,
     shadowOffset: { width: 0, height: 4 },
@@ -1499,24 +1745,25 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.card,
     borderRadius: BorderRadius.xl,
     borderWidth: 1.5,
-    borderColor: Colors.accent + "40",
+    borderColor: Colors.accentBorder,
     padding: Spacing.lg,
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.1,
+    shadowOpacity: 0.08,
     shadowRadius: 12,
     elevation: 4,
     gap: Spacing.sm,
   },
   offerHeader: { flexDirection: "row", alignItems: "center", gap: Spacing.sm },
   offerCode: { color: Colors.text, fontSize: 16, fontWeight: "700", flex: 1 },
+  offerBadgeRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   offerStoreBadge: {
     backgroundColor: Colors.accentLight,
     borderRadius: BorderRadius.round,
     paddingHorizontal: 8,
     paddingVertical: 3,
   },
-  offerStoreBadgeText: { color: Colors.accent, fontSize: 12, fontWeight: "600" },
+  offerStoreBadgeText: { color: Colors.accentInk, fontSize: 12, fontWeight: "600" },
   offerAmount: { color: Colors.text, fontSize: 16, fontWeight: "800" },
   offerDistRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   offerDist: { color: Colors.textMuted, fontSize: 13 },
@@ -1532,7 +1779,7 @@ const styles = StyleSheet.create({
     flexShrink: 0,
     marginTop: 1,
   },
-  offerStoreSeqText: { color: Colors.accent, fontSize: 11, fontWeight: "700" },
+  offerStoreSeqText: { color: Colors.accentInk, fontSize: 11, fontWeight: "700" },
   offerStoreName: { color: Colors.text, fontSize: 14, fontWeight: "600" },
   offerStoreAddr: { color: Colors.textMuted, fontSize: 12, marginTop: 1 },
   offerStoreDistBadge: {
@@ -1545,7 +1792,7 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     flexShrink: 0,
   },
-  offerStoreDistText: { color: Colors.accent, fontSize: 11, fontWeight: "700" },
+  offerStoreDistText: { color: Colors.accentInk, fontSize: 11, fontWeight: "700" },
   offerStoreMetaRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 3 },
   offerStoreMeta: { color: Colors.textMuted, fontSize: 11 },
   offerStoreCallBtn: {
@@ -1554,12 +1801,12 @@ const styles = StyleSheet.create({
     gap: 4,
     backgroundColor: Colors.accentLight,
     borderWidth: 1,
-    borderColor: Colors.accent + "40",
+    borderColor: Colors.accentBorder,
     borderRadius: BorderRadius.round,
     paddingHorizontal: 8,
     paddingVertical: 4,
   },
-  offerStoreCallText: { color: Colors.accent, fontSize: 11, fontWeight: "700" },
+  offerStoreCallText: { color: Colors.accentInk, fontSize: 11, fontWeight: "700" },
   offerDropRow: {
     flexDirection: "row",
     alignItems: "flex-start",
@@ -1583,9 +1830,10 @@ const styles = StyleSheet.create({
     borderColor: Colors.border,
     backgroundColor: Colors.surface,
   },
-  ignoreBtnText: { color: Colors.textMuted, fontSize: 14, fontWeight: "600" },
+  // textSecondary on the sand button (textMuted is under 4.5:1 there).
+  ignoreBtnText: { color: Colors.textSecondary, fontSize: 14, fontWeight: "600" },
+  acceptBtnSlot: { flex: 2 },
   acceptBtn: {
-    flex: 2,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -1593,9 +1841,9 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.accent,
     borderRadius: BorderRadius.md,
     height: 50,
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.3,
+    shadowOpacity: 0.15,
     shadowRadius: 6,
     elevation: 4,
   },
@@ -1613,6 +1861,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     marginBottom: Spacing.md,
   },
+  emptyIconWarn: { backgroundColor: Colors.warningLight },
   emptyTitle: { color: Colors.text, fontSize: 17, fontWeight: "700" },
   emptySub: { color: Colors.textMuted, fontSize: 14, marginTop: 6, textAlign: "center" },
 
@@ -1620,24 +1869,30 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "flex-start",
     gap: 10,
-    backgroundColor: Colors.danger + "15",
+    backgroundColor: Colors.dangerLight,
     borderRadius: BorderRadius.md,
     borderWidth: 1,
-    borderColor: Colors.danger + "40",
+    borderColor: Colors.dangerBorder,
     padding: Spacing.md,
   },
+  statusPending: { backgroundColor: Colors.warningLight, borderColor: Colors.warningBorder },
+  statusPendingText: { color: Colors.warningText },
   profileErrorBanner: {
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
-    backgroundColor: Colors.accentLight,
+    // A warning, not good news: these were on the green success tint. No
+    // marginBottom: the ScrollView's gap already spaces them.
+    backgroundColor: Colors.warningLight,
+    borderWidth: 1,
+    borderColor: Colors.warningBorder,
     borderRadius: BorderRadius.md,
     padding: Spacing.md,
-    marginBottom: Spacing.md,
   },
-  profileErrorText: { flex: 1, color: Colors.text, fontSize: 13, fontWeight: "600" },
+  profileErrorText: { flex: 1, color: Colors.warningText, fontSize: 13, fontWeight: "600" },
+  alertSetupMain: { flex: 1, flexDirection: "row", alignItems: "center", gap: 10 },
   statusWarningText: {
-    color: Colors.danger,
+    color: Colors.dangerText,
     fontSize: 13,
     fontWeight: "500",
     lineHeight: 18,
@@ -1654,7 +1909,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   adminContactText: {
-    color: Colors.accent,
+    color: Colors.accentInk,
     fontSize: 13,
     fontWeight: "700",
   },
@@ -1662,12 +1917,13 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
-    backgroundColor: Colors.online,
+    // The darker green: white 14 px text on the leaf green is only 4.3:1.
+    backgroundColor: Colors.successText,
     borderRadius: BorderRadius.md,
     padding: Spacing.md,
   },
   verifiedBannerText: {
-    color: "#fff",
+    color: Colors.accentText,
     fontSize: 14,
     fontWeight: "600",
     flex: 1,
@@ -1677,16 +1933,25 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    backgroundColor: Colors.accentLight,
+    backgroundColor: Colors.successLight,
     borderRadius: BorderRadius.md,
     borderWidth: 1,
-    borderColor: Colors.accent + "30",
+    borderColor: Colors.successBorder,
     paddingHorizontal: Spacing.md,
     paddingVertical: Spacing.sm,
   },
   bannerCompactText: {
-    color: Colors.accent,
+    color: Colors.successText,
     fontSize: 13,
     fontWeight: "700",
+  },
+  compactOfflineBtn: {
+    borderWidth: 1.5,
+    borderColor: Colors.offline,
+    borderRadius: BorderRadius.md,
+    backgroundColor: Colors.card,
+    paddingHorizontal: Spacing.sm,
+    minHeight: 32,
+    justifyContent: "center",
   },
 });

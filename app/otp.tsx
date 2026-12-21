@@ -14,12 +14,24 @@ import {
   ScrollView,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter, useLocalSearchParams } from "expo-router";
+import { useLocalSearchParams } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../constants/theme";
 import { apiFetch } from "../constants/api";
 import { clearSession, saveSession } from "../session";
 import { resolveAuthenticatedRoute } from "../lib/riderVerification";
+import { goBackOr, resetTo, useHardwareBack } from "../lib/navigation";
+import {
+  describeVerifyFailure,
+  POST_LOGIN_REQUEST,
+  registrationCheckFromError,
+  SEND_OTP_TIMEOUT_MS,
+  sendOtpErrorMessage,
+  STILL_UNREACHABLE,
+  VerifyAttemptsFailed,
+  verifyOtpWithRetry,
+  type RegistrationCheck,
+} from "../lib/otpVerify";
 
 const OTP_LENGTH = 6;
 
@@ -46,6 +58,8 @@ function toStoredSupabaseSession(supabaseSession?: { access_token: string; refre
 }
 
 async function hasRegisteredRiderProfile(token: string): Promise<boolean> {
+  // Bounded (12 s, one quick retry on a fast failure only): this runs after
+  // the code was accepted, and a default GET could hold the spinner ~47 s.
   const profileRes = await apiFetch<{
     success?: boolean;
     profile?: {
@@ -55,7 +69,7 @@ async function hasRegisteredRiderProfile(token: string): Promise<boolean> {
       verification_document?: string | null;
       address?: string | null;
     };
-  }>("/delivery-partner/profile", {}, token);
+  }>("/delivery-partner/profile", { ...POST_LOGIN_REQUEST }, token);
 
   const profile = profileRes?.profile;
   if (!profileRes?.success || !profile) return false;
@@ -72,8 +86,20 @@ async function hasRegisteredRiderProfile(token: string): Promise<boolean> {
   return Boolean(profile.user_id);
 }
 
+/** hasRegisteredRiderProfile as registered / not_registered / unknown (no answer, 5xx). */
+async function checkRegistration(token: string): Promise<RegistrationCheck> {
+  try {
+    return (await hasRegisteredRiderProfile(token)) ? "registered" : "not_registered";
+  } catch (err) {
+    console.warn("[otp] hasRegisteredRiderProfile check failed:", err);
+    return registrationCheckFromError(err);
+  }
+}
+
+/** A verified "new user" login whose registration check got no answer: kept in memory only. */
+type PendingLogin = { res: VerifyOtpResponse & { token: string } };
+
 export default function OTPScreen() {
-  const router = useRouter();
   const params = useLocalSearchParams<{ phone: string; flow?: "new" | "existing" }>();
   const phone = params.phone;
   const flow = params.flow;
@@ -90,6 +116,23 @@ export default function OTPScreen() {
   const verifyingRef = useRef(false);
   // Same guard for Resend: a double tap sent (and billed) two OTP SMS.
   const resendingRef = useRef(false);
+  const [resending, setResending] = useState(false);
+  // Shown under the boxes (was a blocking Alert that also always cleared the
+  // code, even after a timeout where the code was still good).
+  const [error, setError] = useState<string | undefined>();
+  // "You're signed in, but we couldn't reach Near & Now": Try again repeats
+  // only the account lookup, never the (already used) code.
+  const [pendingLogin, setPendingLogin] = useState<PendingLogin | null>(null);
+  const [opening, setOpening] = useState(false);
+  const openingRef = useRef(false);
+
+  // Back goes to the phone screen (pop, or replace when the stack is gone),
+  // never out of the app. Ignored while the code is being checked: the answer
+  // would route the rider on from under the phone screen.
+  useHardwareBack(() => {
+    if (!verifyingRef.current && !openingRef.current) goBackOr("/phone");
+    return true;
+  });
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(40)).current;
@@ -132,6 +175,7 @@ export default function OTPScreen() {
 
   const handleDigitChange = (index: number, value: string) => {
     const only = value.replace(/[^0-9]/g, "");
+    if (error) setError(undefined);
 
     if (only.length > 1) {
       // SMS autofill or paste — distribute across all boxes from position 0
@@ -162,19 +206,102 @@ export default function OTPScreen() {
     Alert.alert(
       "Not registered",
       "This phone number is not registered as a delivery partner. Please use New User Registration first.",
-      [{ text: "OK", onPress: () => router.replace("/phone") }]
+      // resetTo: a replace swapped only this screen, leaving [phone, phone].
+      [{ text: "OK", onPress: () => resetTo("/phone") }]
     );
   };
 
+  // A registered rider who came in through "New User": log them in instead of
+  // opening signup again.
+  const finishRegisteredLogin = async (res: VerifyOtpResponse & { token: string }) => {
+    try {
+      await saveSession({
+        token: res.token,
+        supabaseSession: toStoredSupabaseSession(res.supabaseSession),
+        user: {
+          ...res.user!,
+          role: "delivery_partner",
+        },
+        needsSignupCompletion: false,
+      });
+      // resetTo: the phone screen stays out of history, so back on
+      // Home leaves the app instead of flashing the login screen.
+      resetTo(await resolveAuthenticatedRoute(res.token));
+    } catch (routeErr) {
+      // Session is already saved by this point (or saveSession itself
+      // failed, in which case the session-restore on next app launch
+      // will retry) — a routing-resolution failure here means we
+      // genuinely don't know where to send them, but they ARE
+      // logged in. Land on a safe, always-reachable screen instead
+      // of reporting a fake OTP failure and clearing their code.
+      console.warn("[otp] post-login route resolution failed:", routeErr);
+      resetTo("/(tabs)/home");
+    }
+  };
+
+  // Keep the OTP token — signup/complete needs it (returns 403 without auth).
+  // Mark incomplete so splash/root layout force /signup until registration finishes.
+  const openSignup = async (res: VerifyOtpResponse) => {
+    if (res.token && res.user) {
+      await saveSession({
+        token: res.token,
+        user: {
+          ...res.user,
+          role: "delivery_partner",
+          phone: res.user.phone || phone,
+        },
+        needsSignupCompletion: true,
+        signupTicket: res.signupTicket || "",
+      });
+    } else {
+      await clearSession();
+    }
+
+    resetTo({
+      pathname: "/signup",
+      params: {
+        phone: res.phone || phone,
+        signupTicket: res.signupTicket || "",
+      },
+    });
+  };
+
+  /**
+   * The "New User" flow after the code was accepted. The token is only saved
+   * once the registration check gives a clean answer: an unknown result used
+   * to fall back to signup after two slow tries, a dead end for a rider who
+   * is already registered (and the forced signup could not be left).
+   * "unknown" means nothing was saved or opened; the caller offers Try again.
+   */
+  const continueNewUserLogin = async (res: VerifyOtpResponse): Promise<"done" | "unknown"> => {
+    if (res.token && res.user?.role === "delivery_partner") {
+      const registration = await checkRegistration(res.token);
+      if (registration === "registered") {
+        await finishRegisteredLogin({ ...res, token: res.token });
+        return "done";
+      }
+      if (registration === "unknown") return "unknown";
+    }
+    await openSignup(res);
+    return "done";
+  };
+
   const handleVerify = async (code = otp) => {
-    if (code.length !== OTP_LENGTH || verifyingRef.current) return;
+    if (code.length !== OTP_LENGTH || verifyingRef.current || pendingLogin) return;
     verifyingRef.current = true;
     setLoading(true);
+    setError(undefined);
     try {
-      const res = await apiFetch<VerifyOtpResponse>("/api/auth/verify-otp", {
-        method: "POST",
-        body: { phone, otp: code, role: "delivery_partner", name: "Delivery Partner" },
-      });
+      // A try that gets no answer is sent once more with the same code
+      // (lib/otpVerify.ts); an HTTP answer is never repeated.
+      const { res } = await verifyOtpWithRetry((timeoutMs) =>
+        apiFetch<VerifyOtpResponse>("/api/auth/verify-otp", {
+          method: "POST",
+          body: { phone, otp: code, role: "delivery_partner", name: "Delivery Partner" },
+          timeoutMs,
+          retries: 0,
+        })
+      );
 
       const mode = String(res.mode || "").toLowerCase();
       const isSignupMode = mode === "signup" || Boolean(res.signupTicket && !res.token);
@@ -182,83 +309,11 @@ export default function OTPScreen() {
 
       // ── New registration flow ──────────────────────────────────────────
       if (flow === "new") {
-        // Already fully registered → log them in instead of opening signup again
-        if (res.token && isDeliveryPartner) {
-          // The OTP itself is already verified at this point (res.token was
-          // issued by the backend) — a failure in this registration-status
-          // check is a transient network/lookup problem, not proof the OTP
-          // was wrong. Previously any throw here (e.g. a blip in the
-          // profile fetch) fell through to the generic "Verification
-          // Failed" handler below, which is misleading once the OTP itself
-          // has already succeeded. Treat "couldn't check" as "assume not
-          // yet registered" and fall through to the signup branch below,
-          // rather than surfacing a false OTP-failure error.
-          // The rider tapped "New User", so on a failed check we still fall
-          // back to the signup path — but retry once first, since sending an
-          // already-registered rider into an editable signup that _layout.tsx
-          // then forces on every navigation is a dead end if the backend
-          // rejects re-signup.
-          let registered = false;
-          for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-              registered = await hasRegisteredRiderProfile(res.token);
-              break;
-            } catch (checkErr) {
-              console.warn("[otp] hasRegisteredRiderProfile check failed:", checkErr);
-              if (attempt === 0) await new Promise<void>((r) => setTimeout(r, 800));
-            }
-          }
-          if (registered) {
-            try {
-              await saveSession({
-                token: res.token,
-                supabaseSession: toStoredSupabaseSession(res.supabaseSession),
-                user: {
-                  ...res.user!,
-                  role: "delivery_partner",
-                },
-                needsSignupCompletion: false,
-              });
-              router.replace(await resolveAuthenticatedRoute(res.token));
-              return;
-            } catch (routeErr) {
-              // Session is already saved by this point (or saveSession itself
-              // failed, in which case the session-restore on next app launch
-              // will retry) — a routing-resolution failure here means we
-              // genuinely don't know where to send them, but they ARE
-              // logged in. Land on a safe, always-reachable screen instead
-              // of reporting a fake OTP failure and clearing their code.
-              console.warn("[otp] post-login route resolution failed:", routeErr);
-              router.replace("/(tabs)/home");
-              return;
-            }
-          }
+        if ((await continueNewUserLogin(res)) === "unknown" && res.token) {
+          // Signed in, account not reachable: stay here (token in memory
+          // only) with a Try again that repeats just the lookup.
+          setPendingLogin({ res: { ...res, token: res.token } });
         }
-
-        // Keep the OTP token — signup/complete needs it (returns 403 without auth).
-        // Mark incomplete so splash/root layout force /signup until registration finishes.
-        if (res.token && res.user) {
-          await saveSession({
-            token: res.token,
-            user: {
-              ...res.user,
-              role: "delivery_partner",
-              phone: res.user.phone || phone,
-            },
-            needsSignupCompletion: true,
-            signupTicket: res.signupTicket || "",
-          });
-        } else {
-          await clearSession();
-        }
-
-        router.replace({
-          pathname: "/signup",
-          params: {
-            phone: res.phone || phone,
-            signupTicket: res.signupTicket || "",
-          },
-        });
         return;
       }
 
@@ -303,7 +358,7 @@ export default function OTPScreen() {
       });
       // Registered but unverified → pending-verification (docs). Verified → home.
       try {
-        router.replace(await resolveAuthenticatedRoute(res.token));
+        resetTo(await resolveAuthenticatedRoute(res.token));
       } catch (routeErr) {
         // Session is already saved above — a routing-resolution failure
         // here (e.g. the profile fetch inside checkRiderVerification
@@ -314,44 +369,66 @@ export default function OTPScreen() {
         // reported (backend login succeeded per session_token_issued_at,
         // but the app showed "Verification Failed").
         console.warn("[otp] post-login route resolution failed:", routeErr);
-        router.replace("/(tabs)/home");
+        resetTo("/(tabs)/home");
       }
       return;
     } catch (err: unknown) {
-      const error = err as { error?: string };
-      Alert.alert(
-        "Verification Failed",
-        error?.error === "INVALID_OTP"
-          ? "Invalid code. Please try again."
-          : error?.error === "OTP_EXPIRED"
-          ? "Code expired. Please request a new one."
-          : error?.error === "MAX_ATTEMPTS_EXCEEDED"
-          ? "Too many attempts. Request a new code."
-          : "Something went wrong. Try again."
-      );
-      setDigits(Array(OTP_LENGTH).fill(""));
-      inputsRef.current[0]?.focus();
+      // A failure after the code was accepted (saving the login) means the
+      // code is spent, so it says to get a new one, as a 5xx does.
+      const failure =
+        err instanceof VerifyAttemptsFailed
+          ? describeVerifyFailure(err.error, err.retried)
+          : describeVerifyFailure({ status: 500 }, false);
+      setError(failure.message);
+      if (failure.enableResend) setCountdown(0);
+      if (failure.clearDigits) {
+        setDigits(Array(OTP_LENGTH).fill(""));
+        inputsRef.current[0]?.focus();
+      }
     } finally {
       verifyingRef.current = false;
       setLoading(false);
     }
   };
 
+  // "Try again" on the signed-in notice: the account lookup only.
+  const handleOpenAccount = async () => {
+    if (!pendingLogin || openingRef.current) return;
+    openingRef.current = true;
+    setOpening(true);
+    setError(undefined);
+    try {
+      if ((await continueNewUserLogin(pendingLogin.res)) === "unknown") setError(STILL_UNREACHABLE);
+    } catch (err) {
+      console.warn("[otp] opening the account failed:", err);
+      setError(STILL_UNREACHABLE);
+    } finally {
+      openingRef.current = false;
+      setOpening(false);
+    }
+  };
+
   const handleResend = async () => {
     if (countdown > 0 || resendingRef.current) return;
     resendingRef.current = true;
+    setResending(true);
     try {
+      // Never re-sent on its own (SMS cost, rate limit): one longer wait.
       await apiFetch<{ success: boolean }>("/api/auth/send-otp", {
         method: "POST",
         body: { phone },
+        timeoutMs: SEND_OTP_TIMEOUT_MS,
+        retries: 0,
       });
       setCountdown(60);
+      setError(undefined);
       setDigits(Array(OTP_LENGTH).fill(""));
       inputsRef.current[0]?.focus();
-    } catch {
-      Alert.alert("Error", "Failed to resend code.");
+    } catch (err) {
+      Alert.alert("Couldn't resend the code", sendOtpErrorMessage(err));
     } finally {
       resendingRef.current = false;
+      setResending(false);
     }
   };
 
@@ -359,14 +436,11 @@ export default function OTPScreen() {
     <SafeAreaView style={styles.safe} edges={["top", "left", "right"]}>
       <KeyboardAvoidingView
         style={styles.flex}
-        // Android already resizes the window when the keyboard opens
-        // (AndroidManifest's windowSoftInputMode="adjustResize") — adding
-        // KeyboardAvoidingView's own "height" compensation on top of that
-        // double-shrinks the content, which is what made the keyboard look
-        // like it was swallowing the whole screen instead of just its own
-        // space. No behavior needed on Android; iOS still needs "padding"
-        // since it has no equivalent native resize.
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        // "padding" on Android too: with edge-to-edge (SDK 54) adjustResize no
+        // longer shrinks the window, so the keys covered the boxes and Verify.
+        // Padding is the keyboard's measured overlap with this view, so it is
+        // 0 on a phone that still resizes (no double shrink, unlike "height").
+        behavior="padding"
         keyboardVerticalOffset={Platform.OS === "ios" ? 8 : 0}
       >
         <ScrollView
@@ -376,7 +450,14 @@ export default function OTPScreen() {
           showsVerticalScrollIndicator={false}
           automaticallyAdjustKeyboardInsets
         >
-          <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
+          <TouchableOpacity
+            onPress={() => {
+              if (!verifyingRef.current && !openingRef.current) goBackOr("/phone");
+            }}
+            style={styles.backBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Back"
+          >
             <MaterialCommunityIcons name="arrow-left" size={24} color={Colors.text} />
           </TouchableOpacity>
 
@@ -392,49 +473,88 @@ export default function OTPScreen() {
               <Text style={styles.phoneHighlight}>{phone}</Text>
             </Text>
 
-            <View style={styles.otpRow}>
-              {digits.map((d, idx) => (
-                <TextInput
-                  key={idx}
-                  ref={(el) => { inputsRef.current[idx] = el; }}
-                  style={[styles.otpInput, d ? styles.otpInputFilled : null]}
-                  keyboardType="number-pad"
-                  value={d}
-                  onChangeText={(v) => handleDigitChange(idx, v)}
-                  onKeyPress={({ nativeEvent }) => handleKeyPress(idx, nativeEvent.key)}
-                  autoFocus={idx === 0}
-                  textContentType="oneTimeCode"
-                  autoComplete={idx === 0 ? "sms-otp" : "off"}
-                  importantForAutofill={idx === 0 ? "yes" : "no"}
-                  selectTextOnFocus
-                />
-              ))}
-            </View>
-
-            <TouchableOpacity
-              style={[styles.button, !isComplete && styles.buttonDisabled]}
-              onPress={() => handleVerify()}
-              disabled={!isComplete || loading}
-              activeOpacity={0.8}
-            >
-              {loading ? (
-                <ActivityIndicator color={Colors.accentText} />
-              ) : (
-                <Text style={styles.buttonText}>Verify Code</Text>
-              )}
-            </TouchableOpacity>
-
-            <View style={styles.resendRow}>
-              {countdown > 0 ? (
-                <Text style={styles.resendText}>
-                  Resend code in <Text style={styles.timerText}>{countdown}s</Text>
-                </Text>
-              ) : (
-                <TouchableOpacity onPress={handleResend}>
-                  <Text style={styles.resendLink}>Resend Code</Text>
+            {pendingLogin ? (
+              <>
+                <View style={styles.notice} accessibilityLiveRegion="polite">
+                  <MaterialCommunityIcons name="wifi-alert" size={18} color={Colors.warningText} />
+                  <View style={styles.flex}>
+                    <Text style={styles.noticeTitle}>You&apos;re signed in</Text>
+                    <Text style={styles.noticeText}>
+                      We couldn&apos;t reach Near &amp; Now to open your account. Check your internet and try again.
+                    </Text>
+                  </View>
+                </View>
+                {error ? <Text style={styles.errorText}>{error}</Text> : null}
+                <TouchableOpacity
+                  style={[styles.button, opening && styles.buttonDisabled]}
+                  onPress={handleOpenAccount}
+                  disabled={opening}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityState={{ busy: opening, disabled: opening }}
+                >
+                  {opening ? (
+                    <ActivityIndicator color={Colors.accentText} />
+                  ) : (
+                    <Text style={styles.buttonText}>Try again</Text>
+                  )}
                 </TouchableOpacity>
-              )}
-            </View>
+              </>
+            ) : (
+              <>
+                <View style={styles.otpRow}>
+                  {digits.map((d, idx) => (
+                    <TextInput
+                      key={idx}
+                      ref={(el) => { inputsRef.current[idx] = el; }}
+                      style={[styles.otpInput, d ? styles.otpInputFilled : null, error ? styles.otpInputError : null]}
+                      keyboardType="number-pad"
+                      value={d}
+                      onChangeText={(v) => handleDigitChange(idx, v)}
+                      onKeyPress={({ nativeEvent }) => handleKeyPress(idx, nativeEvent.key)}
+                      autoFocus={idx === 0}
+                      textContentType="oneTimeCode"
+                      autoComplete={idx === 0 ? "sms-otp" : "off"}
+                      importantForAutofill={idx === 0 ? "yes" : "no"}
+                      selectTextOnFocus
+                    />
+                  ))}
+                </View>
+
+                {error ? (
+                  <Text style={styles.errorText} accessibilityLiveRegion="polite">
+                    {error}
+                  </Text>
+                ) : null}
+
+                <TouchableOpacity
+                  style={[styles.button, !isComplete && styles.buttonDisabled]}
+                  onPress={() => handleVerify()}
+                  disabled={!isComplete || loading}
+                  activeOpacity={0.8}
+                >
+                  {loading ? (
+                    <ActivityIndicator color={Colors.accentText} />
+                  ) : (
+                    <Text style={styles.buttonText}>Verify Code</Text>
+                  )}
+                </TouchableOpacity>
+
+                <View style={styles.resendRow}>
+                  {countdown > 0 ? (
+                    <Text style={styles.resendText}>
+                      Resend code in <Text style={styles.timerText}>{countdown}s</Text>
+                    </Text>
+                  ) : resending ? (
+                    <Text style={styles.resendText}>Sending a new code…</Text>
+                  ) : (
+                    <TouchableOpacity onPress={handleResend}>
+                      <Text style={styles.resendLink}>Resend Code</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </>
+            )}
           </Animated.View>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -484,7 +604,7 @@ const styles = StyleSheet.create({
     marginBottom: Spacing.xl,
     lineHeight: 22,
   },
-  phoneHighlight: { color: Colors.accent, fontWeight: "700" },
+  phoneHighlight: { color: Colors.accentInk, fontWeight: "700" },
   otpRow: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -494,7 +614,7 @@ const styles = StyleSheet.create({
   otpInput: {
     flex: 1,
     height: 58,
-    backgroundColor: Colors.surface,
+    backgroundColor: Colors.card,
     borderWidth: 2,
     borderColor: Colors.border,
     borderRadius: BorderRadius.md,
@@ -511,15 +631,33 @@ const styles = StyleSheet.create({
     borderColor: Colors.accent,
     backgroundColor: Colors.accentLight,
   },
+  otpInputError: { borderColor: Colors.danger },
+  errorText: {
+    color: Colors.dangerText,
+    fontSize: 14,
+    lineHeight: 20,
+    marginTop: -Spacing.md,
+    marginBottom: Spacing.lg,
+  },
+  notice: {
+    flexDirection: "row",
+    gap: Spacing.sm,
+    padding: Spacing.md,
+    borderRadius: BorderRadius.md,
+    backgroundColor: Colors.warningLight,
+    marginBottom: Spacing.lg,
+  },
+  noticeTitle: { color: Colors.text, fontSize: 15, fontWeight: "700", marginBottom: 2 },
+  noticeText: { color: Colors.textSecondary, fontSize: 14, lineHeight: 20 },
   button: {
     backgroundColor: Colors.accent,
     borderRadius: BorderRadius.lg,
     height: 56,
     alignItems: "center",
     justifyContent: "center",
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
+    shadowOpacity: 0.15,
     shadowRadius: 12,
     elevation: 6,
   },
@@ -527,6 +665,6 @@ const styles = StyleSheet.create({
   buttonText: { color: Colors.accentText, fontSize: 16, fontWeight: "700" },
   resendRow: { alignItems: "center", marginTop: Spacing.lg },
   resendText: { color: Colors.textMuted, fontSize: 14 },
-  timerText: { color: Colors.accent, fontWeight: "700" },
-  resendLink: { color: Colors.accent, fontSize: 15, fontWeight: "700" },
+  timerText: { color: Colors.accentInk, fontWeight: "700" },
+  resendLink: { color: Colors.accentInk, fontSize: 15, fontWeight: "700" },
 });

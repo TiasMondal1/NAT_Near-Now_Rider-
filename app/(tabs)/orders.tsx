@@ -7,12 +7,17 @@ import {
   TouchableOpacity,
   RefreshControl,
   ActivityIndicator,
-  Animated,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter, useFocusEffect } from "expo-router";
+import { useFocusEffect } from "expo-router";
+import { openDelivery } from "../../lib/navigation";
+import { useIsFocused } from "@react-navigation/native";
+import { useOnForeground } from "../../lib/useSmartPoll";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../../constants/theme";
+import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH, Motion } from "../../constants/theme";
+import { FadeInView, PressableScale } from "../../components/ui";
+import { ScreenHeader } from "../../components/ScreenHeader";
+import { WeatherBar } from "../../components/weather/WeatherBanner";
 import { apiFetch } from "../../constants/api";
 import { getSession } from "../../session";
 import { ORDERS_PAGE_SIZE, appendPage, mergeFirstPage } from "../../lib/orderPaging";
@@ -35,22 +40,37 @@ type Order = {
 // was never actually emitted; picking_up/picked_up were missing here entirely
 // and fell through to the generic default below, showing the raw status
 // string with an unstyled help-circle icon.
-const STATUS_CONFIG: Record<string, { label: string; icon: string; color: string; bg: string }> = {
-  rider_assigned: { label: "Pickup", icon: "store", color: Colors.accent, bg: Colors.accentLight },
-  picking_up: { label: "Picking Up", icon: "moped", color: Colors.warning, bg: Colors.warningLight },
-  picked_up: { label: "Delivering", icon: "truck-delivery", color: Colors.warning, bg: Colors.warningLight },
-  completed: { label: "Delivered", icon: "check-circle", color: Colors.success, bg: Colors.successLight },
+//
+// Colours by meaning: the next step is saffron (brand), work in progress is
+// blue (it is not a warning: gold here read as "something is wrong"), done is
+// green. Text uses each set's dark *Text shade so 12 px labels stay readable.
+const STATUS_CONFIG: Record<string, { label: string; icon: string; color: string; bg: string; border: string }> = {
+  rider_assigned: { label: "Pickup", icon: "store", color: Colors.accentInk, bg: Colors.accentLight, border: Colors.accentBorder },
+  picking_up: { label: "Picking Up", icon: "moped", color: Colors.infoText, bg: Colors.infoLight, border: Colors.infoBorder },
+  picked_up: { label: "Delivering", icon: "truck-delivery", color: Colors.infoText, bg: Colors.infoLight, border: Colors.infoBorder },
+  completed: { label: "Delivered", icon: "check-circle", color: Colors.successText, bg: Colors.successLight, border: Colors.successBorder },
 };
 
+// Only the first rows are staggered; later ones (Load more, scrolling back to
+// a re-mounted row) start at once, so a long list is not slow to fill.
+const STAGGER_ROWS = 8;
 
-const OrderCard = memo(function OrderCard({ item, onPress }: { item: Order; onPress: (id: string) => void }) {
+
+const OrderCard = memo(function OrderCard({ item, index, onPress }: { item: Order; index: number; onPress: (id: string) => void }) {
   const config = STATUS_CONFIG[item.status] || {
-    label: item.status, icon: "help-circle", color: Colors.textMuted, bg: Colors.surfaceLight,
+    label: item.status, icon: "help-circle", color: Colors.textMuted, bg: Colors.surfaceLight, border: Colors.border,
   };
   const itemCount = item.order_items?.length || 0;
 
   return (
-    <TouchableOpacity style={styles.card} onPress={() => onPress(item.id)} activeOpacity={0.7}>
+    // Keyed by order id (keyExtractor), so a row fades in once when it first
+    // mounts, not again on every refresh.
+    <FadeInView delay={index < STAGGER_ROWS ? index * Motion.stagger : 0}>
+    <PressableScale
+      style={styles.card}
+      onPress={() => onPress(item.id)}
+      accessibilityLabel={`Order #${item.order_code || ""}, ${config.label}`}
+    >
       <View style={styles.cardTop}>
         <View style={[styles.cardIconWrap, { backgroundColor: config.bg }]}>
           <MaterialCommunityIcons name={config.icon as any} size={20} color={config.color} />
@@ -70,7 +90,7 @@ const OrderCard = memo(function OrderCard({ item, onPress }: { item: Order; onPr
       </View>
 
       <View style={styles.cardBottom}>
-        <View style={[styles.statusBadge, { borderColor: config.color, backgroundColor: config.bg }]}>
+        <View style={[styles.statusBadge, { borderColor: config.border, backgroundColor: config.bg }]}>
           <Text style={[styles.statusText, { color: config.color }]}>{config.label}</Text>
         </View>
         <View style={styles.metaRow}>
@@ -82,14 +102,14 @@ const OrderCard = memo(function OrderCard({ item, onPress }: { item: Order; onPr
       </View>
 
       <View style={styles.cardArrow}>
-        <MaterialCommunityIcons name="chevron-right" size={20} color={Colors.textMuted} />
+        <MaterialCommunityIcons name="chevron-right" size={20} color={Colors.textTertiary} />
       </View>
-    </TouchableOpacity>
+    </PressableScale>
+    </FadeInView>
   );
 });
 
 export default function OrdersScreen() {
-  const router = useRouter();
   const [tab, setTab] = useState<"active" | "completed">("active");
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
@@ -109,16 +129,6 @@ export default function OrdersScreen() {
   // page from the other tab.
   const requestSeqRef = useRef(0);
   const loadingMoreRef = useRef(false);
-
-  const fadeAnim = useRef(new Animated.Value(0)).current;
-  const slideAnim = useRef(new Animated.Value(20)).current;
-
-  useEffect(() => {
-    Animated.parallel([
-      Animated.timing(fadeAnim, { toValue: 1, duration: 400, useNativeDriver: true }),
-      Animated.timing(slideAnim, { toValue: 0, duration: 400, useNativeDriver: true }),
-    ]).start();
-  }, [fadeAnim, slideAnim]);
 
   useEffect(() => {
     (async () => {
@@ -233,30 +243,35 @@ export default function OrdersScreen() {
       fetchOrdersRef.current(false, true);
     }, [])
   );
+  // Returning to the app does not re-focus the tab, so refresh then too.
+  const isFocused = useIsFocused();
+  useOnForeground(() => fetchOrdersRef.current(false, true), isFocused);
 
   // Identity-stable so OrderCard's memo isn't defeated by a fresh closure
-  // per row on every list render.
-  const openOrder = useCallback(
-    (id: string) => router.push({ pathname: "/delivery/[orderId]", params: { orderId: id } }),
-    [router]
-  );
+  // per row on every list render. openDelivery ignores a second tap on the
+  // same order within 800 ms (a double tap pushed two delivery screens).
+  const openOrder = useCallback((id: string) => openDelivery(id), []);
   const renderOrder = useCallback(
-    ({ item }: { item: Order }) => <OrderCard item={item} onPress={openOrder} />,
+    ({ item, index }: { item: Order; index: number }) => <OrderCard item={item} index={index} onPress={openOrder} />,
     [openOrder]
   );
 
   return (
-    <SafeAreaView style={styles.safe}>
+    // No top edge: the weather bar draws under the status bar.
+    <SafeAreaView style={styles.safe} edges={["left", "right"]}>
+      <WeatherBar active={isFocused} />
       <View style={styles.responsiveWrap}>
-      <Animated.View style={{ opacity: fadeAnim, transform: [{ translateY: slideAnim }] }}>
-        <View style={styles.headerRow}>
-          <Text style={styles.header}>Orders</Text>
-          {orders.length > 0 && (
-            <View style={styles.countBadge}>
-              <Text style={styles.countBadgeText}>{orders.length}{hasMore ? "+" : ""}</Text>
-            </View>
-          )}
-        </View>
+      <FadeInView>
+        <ScreenHeader
+          title="Orders"
+          titleAccessory={
+            orders.length > 0 ? (
+              <View style={styles.countBadge}>
+                <Text style={styles.countBadgeText}>{orders.length}{hasMore ? "+" : ""}</Text>
+              </View>
+            ) : null
+          }
+        />
 
         <View style={styles.tabs}>
           {(["active", "completed"] as const).map((t) => (
@@ -264,6 +279,8 @@ export default function OrdersScreen() {
               key={t}
               style={[styles.tab, tab === t && styles.tabActive]}
               onPress={() => setTab(t)}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: tab === t }}
             >
               <MaterialCommunityIcons
                 name={t === "active" ? "truck-fast-outline" : "clipboard-check-outline"}
@@ -277,11 +294,11 @@ export default function OrdersScreen() {
             </TouchableOpacity>
           ))}
         </View>
-      </Animated.View>
+      </FadeInView>
 
       {loadError && orders.length > 0 && (
         <View style={styles.staleBanner}>
-          <MaterialCommunityIcons name="wifi-alert" size={14} color={Colors.warning} />
+          <MaterialCommunityIcons name="wifi-alert" size={14} color={Colors.warningText} />
           <Text style={styles.staleBannerText}>Connection issue — this list may be outdated</Text>
         </View>
       )}
@@ -330,8 +347,8 @@ export default function OrdersScreen() {
           ListEmptyComponent={
             loadError ? (
               <View style={styles.centered}>
-                <View style={[styles.emptyIconWrap, { backgroundColor: Colors.warningLight }]}>
-                  <MaterialCommunityIcons name="wifi-alert" size={40} color={Colors.warning} />
+                <View style={[styles.emptyIconWrap, styles.emptyIconWarn]}>
+                  <MaterialCommunityIcons name="wifi-alert" size={40} color={Colors.warningText} />
                 </View>
                 <Text style={styles.emptyTitle}>Couldn&apos;t load orders</Text>
                 <Text style={styles.emptySub}>Check your connection and try again.</Text>
@@ -352,8 +369,10 @@ export default function OrdersScreen() {
                   {tab === "active" ? "No active orders" : "No past orders"}
                 </Text>
                 <Text style={styles.emptySub}>
+                  {/* This tab does not know whether the rider is online, so the
+                      old "Go online…" read wrong for a rider who already was. */}
                   {tab === "active"
-                    ? "Go online to start receiving orders"
+                    ? "Accepted orders appear here"
                     : "Your completed deliveries will appear here"}
                 </Text>
               </View>
@@ -375,19 +394,12 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
     borderWidth: 1,
     borderColor: Colors.accent,
+    backgroundColor: Colors.card,
   },
-  loadMoreText: { color: Colors.accent, fontSize: 14, fontWeight: "600" },
+  loadMoreText: { color: Colors.accentInk, fontSize: 14, fontWeight: "600" },
   safe: {
     flex: 1,
     backgroundColor: Colors.bg,
-  },
-  headerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: Spacing.sm,
-    paddingHorizontal: Spacing.lg,
-    paddingTop: Spacing.md,
-    paddingBottom: Spacing.sm,
   },
   staleBanner: {
     flexDirection: "row",
@@ -397,12 +409,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.lg,
     paddingVertical: 8,
   },
-  staleBannerText: { color: Colors.warning, fontSize: 12, fontWeight: "600", flex: 1 },
-  header: {
-    color: Colors.text,
-    fontSize: 28,
-    fontWeight: "800",
-  },
+  staleBannerText: { color: Colors.warningText, fontSize: 12, fontWeight: "600", flex: 1 },
   countBadge: {
     backgroundColor: Colors.accent,
     borderRadius: BorderRadius.round,
@@ -431,14 +438,14 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.round,
     borderWidth: 1,
     borderColor: Colors.border,
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
   },
   tabActive: {
     backgroundColor: Colors.accent,
     borderColor: Colors.accent,
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
+    shadowOpacity: 0.12,
     shadowRadius: 6,
     elevation: 4,
   },
@@ -459,6 +466,9 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.card,
     borderRadius: BorderRadius.lg,
     padding: Spacing.lg,
+    // Room for the absolutely-placed chevron (right 16, 20 wide): it was
+    // drawn over the end of the one-line address.
+    paddingRight: Spacing.xl + 8,
     borderWidth: 1,
     borderColor: Colors.border,
     shadowColor: Colors.shadow,
@@ -497,7 +507,8 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing.xs,
   },
   amountText: {
-    color: Colors.accent,
+    color: Colors.accentInk,
+    fontVariant: ["tabular-nums"],
     fontSize: 16,
     fontWeight: "700",
   },
@@ -517,7 +528,10 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: Spacing.sm,
     paddingLeft: 54,
+    // Clear of the absolute chevron (cardArrow).
+    paddingRight: 24,
   },
   statusBadge: {
     borderWidth: 1,
@@ -529,8 +543,13 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "600",
   },
+  // Shrinks and wraps on narrow phones: the date drops to its own line
+  // instead of running into the status chip.
   metaRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
+    flexShrink: 1,
     gap: Spacing.sm,
   },
   metaText: {
@@ -559,6 +578,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     marginBottom: Spacing.md,
   },
+  emptyIconWarn: { backgroundColor: Colors.warningLight },
   emptyTitle: {
     color: Colors.text,
     fontSize: 17,
@@ -572,12 +592,14 @@ const styles = StyleSheet.create({
     textAlign: "center",
     paddingHorizontal: Spacing.xl,
   },
+  // The primary button, as on the tabs' own retry: white on gold was 3:1.
   retryBtn: {
     marginTop: Spacing.md,
-    backgroundColor: Colors.warning,
+    backgroundColor: Colors.accent,
     borderRadius: BorderRadius.md,
     paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.sm,
+    minHeight: 44,
+    justifyContent: "center",
   },
-  retryBtnText: { color: "#fff", fontWeight: "600" },
+  retryBtnText: { color: Colors.accentText, fontWeight: "700" },
 });

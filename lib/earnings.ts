@@ -60,6 +60,16 @@ export function earningsWindow(now: number): EarningsWindow {
   return { todayStart: midnight.getTime(), weekStart: now - 7 * DAY_MS };
 }
 
+/**
+ * Milliseconds until the next local midnight (at least 1 s), when "Today"
+ * must move on for a screen left open.
+ */
+export function msToNextDay(now: number): number {
+  const next = new Date(now);
+  next.setHours(24, 0, 0, 0);
+  return Math.max(1_000, next.getTime() - now);
+}
+
 export function summaryPath(win: EarningsWindow): string {
   const q = (t: number) => encodeURIComponent(new Date(t).toISOString());
   return `/delivery-partner/earnings/summary?today_start=${q(win.todayStart)}&week_start=${q(win.weekStart)}`;

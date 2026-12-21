@@ -7,23 +7,31 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  KeyboardAvoidingView,
+  Platform,
   ScrollView,
   TextInput,
   RefreshControl,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter, useLocalSearchParams } from "expo-router";
+import { Stack, useLocalSearchParams } from "expo-router";
 import * as Haptics from "expo-haptics";
 import * as Location from "expo-location";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../../constants/theme";
-import { apiFetch } from "../../constants/api";
+import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH, Typography } from "../../constants/theme";
+import { PressableScale } from "../../components/ui";
+import { ANSWER_REQUEST, apiFetch, POLL_REQUEST, withTimeout } from "../../constants/api";
 import { getSession } from "../../session";
 import { useRiderVerificationGate } from "../../lib/useRiderVerificationGate";
+import { useSmartPoll } from "../../lib/useSmartPoll";
 import { callNumber, openNavigation } from "../../lib/openLink";
 import CodCollectionBox, { isCodSettled, type CodCollection } from "../../components/CodCollectionBox";
+import { RideWeatherWarning } from "../../components/weather/RideWeatherWarning";
 import { haversineKm, fmtDist } from "../../lib/geo";
 import { useRetryCountdown, fmtCountdown } from "../../lib/useRetryCountdown";
+import { goBackOr, holdDeliveryRequest, openHome, useHardwareBack } from "../../lib/navigation";
+import { isDeliveredStatus, shouldReadBack, unconfirmedStepMessage } from "../../lib/orderAnswerRules";
+import { quantityText } from "../../lib/orderText";
 
 type StoreStop = {
   allocation_id: string;
@@ -83,14 +91,20 @@ function PickupStopCard({
   onDone,
   driverLat,
   driverLng,
+  onBusyChange,
+  readBack,
 }: {
   stop: StoreStop;
   orderId: string;
   token: string;
   isNext: boolean;
   onDone: () => void;
+  /** Re-reads the pickup sequence (and shows it); null when that read fails. */
+  readBack: () => Promise<{ stops: StoreStop[] } | null>;
   driverLat: number | null;
   driverLng: number | null;
+  /** Tells the screen a pickup-code check is in flight, so back waits for it. */
+  onBusyChange?: (key: string, busy: boolean) => void;
 }) {
   const [code, setCode] = useState("");
   const [verifying, setVerifying] = useState(false);
@@ -111,11 +125,12 @@ function PickupStopCard({
     if (verifyingRef.current) return;
     verifyingRef.current = true;
     setVerifying(true);
+    onBusyChange?.(stop.allocation_id, true);
     setCodeErr("");
     try {
       const res = await apiFetch<{ success: boolean }>(
         `/delivery-partner/orders/${orderId}/stores/${stop.allocation_id}/verify-code`,
-        { method: "POST", body: { code } },
+        { method: "POST", body: { code }, ...ANSWER_REQUEST },
         token
       );
       if (res.success) {
@@ -124,10 +139,23 @@ function PickupStopCard({
       }
     } catch (e: any) {
       if (e?.retryAfterSeconds) retryCountdown.start(e.retryAfterSeconds);
+      if (shouldReadBack(e)) {
+        // No answer: the store may already show this stop as collected (the
+        // server keeps going after the app stops waiting). Look before
+        // saying anything; a timeout must never read as "Incorrect code".
+        const fresh = await readBack();
+        if (fresh?.stops.some((s) => s.allocation_id === stop.allocation_id && s.picked_up)) {
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          return;
+        }
+        setCodeErr(unconfirmedStepMessage("pickup"));
+        return;
+      }
       setCodeErr(e?.error || e?.message || "Incorrect code — try again");
     } finally {
       verifyingRef.current = false;
       setVerifying(false);
+      onBusyChange?.(stop.allocation_id, false);
     }
   };
 
@@ -201,9 +229,7 @@ function PickupStopCard({
         <Text style={styles.stopItemsLabel}>Items to collect</Text>
         {(stop.items ?? []).map((item) => (
           <View key={item.id} style={styles.stopItemRow}>
-            <Text style={styles.stopItemQty}>
-              {item.quantity}{item.unit ? ` ${item.unit}` : ""}
-            </Text>
+            <Text style={styles.stopItemQty}>{quantityText(item)}</Text>
             <Text style={styles.stopItemName}>{item.product_name}</Text>
           </View>
         ))}
@@ -278,9 +304,27 @@ function PickupStopCard({
 }
 
 export default function DeliveryScreen() {
-  const router = useRouter();
   const { orderId } = useLocalSearchParams<{ orderId: string }>();
-  const { checking: verificationChecking, verified: verificationVerified } = useRiderVerificationGate("require-verified");
+  // This screen's gate polls while it is on top; the tabs layout's gate
+  // underneath goes quiet while covered (both are focus-gated), so a
+  // suspension mid-delivery is still noticed, by one gate, not two.
+  const {
+    checking: verificationChecking,
+    verified: verificationVerified,
+    checkFailed: verificationCheckFailed,
+    refresh: refreshVerification,
+  } = useRiderVerificationGate("require-verified");
+  // "Couldn't verify" Try again: shows it is working, and one check at a time.
+  const [verifyRetrying, setVerifyRetrying] = useState(false);
+  const retryVerification = async () => {
+    if (verifyRetrying) return;
+    setVerifyRetrying(true);
+    try {
+      await refreshVerification({ fresh: true });
+    } finally {
+      setVerifyRetrying(false);
+    }
+  };
   const [order, setOrder] = useState<ActiveOrder | null>(null);
   const [stops, setStops] = useState<StoreStop[]>([]);
   const [loading, setLoading] = useState(true);
@@ -307,9 +351,35 @@ export default function DeliveryScreen() {
   const [driverLng, setDriverLng] = useState<number | null>(null);
   const [pollStale, setPollStale] = useState(false);
   const consecutivePollFailuresRef = useRef(0);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Set once the order ended without this rider: stops the poll below.
+  const [pollStopped, setPollStopped] = useState(false);
   const slideAnim = useRef(new Animated.Value(30)).current;
   const fadeAnim = useRef(new Animated.Value(0)).current;
+
+  // Back never drops a delivery mid-request. While Mark Delivered, the
+  // delivery OTP, a pickup code or a cash/QR step is waiting for the server,
+  // back (arrow, Android button, iOS swipe) is held: leaving hid the answer,
+  // so a failed "delivered" went unseen. Otherwise back pops to the screen
+  // underneath, or goes Home when this screen was opened with nothing under
+  // it (a push tap on a cold start).
+  const [busyParts, setBusyParts] = useState<Record<string, boolean>>({});
+  const markBusy = useCallback((key: string, busy: boolean) => {
+    setBusyParts((prev) => (!!prev[key] === busy ? prev : { ...prev, [key]: busy }));
+  }, []);
+  const markCodBusy = useCallback((busy: boolean) => markBusy("cod", busy), [markBusy]);
+  const requestInFlight = delivering || otpVerifying || Object.values(busyParts).some(Boolean);
+  const requestInFlightRef = useRef(requestInFlight);
+  requestInFlightRef.current = requestInFlight;
+  // A Home/Profile push tap would close this screen the same way: hold those
+  // taps too (lib/navigation.ts openTapTarget) until the answer is in.
+  useEffect(() => (requestInFlight ? holdDeliveryRequest() : undefined), [requestInFlight]);
+  const leave = useCallback(() => {
+    if (!requestInFlightRef.current) goBackOr("/(tabs)/home");
+  }, []);
+  useHardwareBack(() => {
+    leave();
+    return true;
+  });
 
   // Fires once per screen even if several polls notice the same thing.
   const orderGoneRef = useRef(false);
@@ -317,23 +387,27 @@ export default function DeliveryScreen() {
     (message: string) => {
       if (orderGoneRef.current) return;
       orderGoneRef.current = true;
-      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+      setPollStopped(true);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
       Alert.alert("Delivery ended", message, [
-        { text: "OK", onPress: () => router.dismissTo("/(tabs)/home") },
+        { text: "OK", onPress: openHome },
       ]);
     },
-    [router]
+    []
   );
 
+  // Returns what it read (null when the read failed or the order ended), so
+  // a step whose answer was lost can check whether it went through.
   const loadSequence = useCallback(
-    async (t: string, silent = false) => {
+    async (t: string, silent = false): Promise<{ order: ActiveOrder; stops: StoreStop[] } | null> => {
+      let loaded: { order: ActiveOrder; stops: StoreStop[] } | null = null;
       try {
+        // Background polls: 12 s, no second wait after a timeout (the next
+        // tick asks again); the first load keeps the default retries.
         const res = await apiFetch<{ order: ActiveOrder; stops: StoreStop[] }>(
           `/delivery-partner/orders/${orderId}/pickup-sequence`,
-          {},
-          t,
-          silent ? 0 : 2  // no retries for background polls, keep retries for initial load
+          silent ? { ...POLL_REQUEST } : {},
+          t
         );
         // The order can end without this rider's involvement: cancelled by
         // the customer/admin, or reassigned to another rider. Previously the
@@ -341,8 +415,9 @@ export default function DeliveryScreen() {
         // collecting items. Stop here and send them back to Home.
         if (TERMINAL_NOT_OURS_STATUSES.has(String(res.order?.status ?? "").toLowerCase())) {
           handleOrderGone("This order was cancelled. You've been returned to Home.");
-          return;
+          return null;
         }
+        loaded = { order: res.order, stops: res.stops };
         setOrder(res.order);
         setStops(res.stops);
         setLoadError(false);
@@ -364,7 +439,7 @@ export default function DeliveryScreen() {
         // failure — don't just show the "may be outdated" banner.
         if (silent && (err?.status === 403 || err?.status === 404)) {
           handleOrderGone("This order is no longer assigned to you. You've been returned to Home.");
-          return;
+          return null;
         }
         if (!silent) {
           // The initial (non-silent) load failing left `order` null forever
@@ -388,6 +463,7 @@ export default function DeliveryScreen() {
       }
       setLoading(false);
       setRefreshing(false);
+      return loaded;
     },
     [orderId, slideAnim, fadeAnim, handleOrderGone]
   );
@@ -398,7 +474,8 @@ export default function DeliveryScreen() {
       // re-prompt a rider who denied permission on every tick (Android).
       const { status } = await Location.getForegroundPermissionsAsync();
       if (status !== "granted") return;
-      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      // Bounded: this runs inside the poll, which waits for it before the next tick.
+      const loc = await withTimeout(Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }), 10_000);
       setDriverLat(loc.coords.latitude);
       setDriverLng(loc.coords.longitude);
     } catch (err) {
@@ -445,29 +522,20 @@ export default function DeliveryScreen() {
     // replaced with a one-off read here plus a periodic read piggybacked on
     // the poll interval below — no second continuous subscription needed.
     refreshLocation();
-
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-    };
   }, [loadSequence, refreshLocation]);
 
-  useEffect(() => {
-    if (!token) return;
-    pollRef.current = setInterval(() => {
-      loadSequence(token, true);
-      refreshLocation();
-    }, 10000);
-    return () => { if (pollRef.current) clearInterval(pollRef.current); };
-  }, [token, loadSequence, refreshLocation]);
-
-  // Once the order is delivered, the 10s pickup-sequence poll above has
+  // Once the order is delivered, the 10s pickup-sequence poll below has
   // nothing left to do — a rider lingering on the "Order Delivered!" screen
   // would otherwise keep polling indefinitely for no functional reason.
   const isDeliveryComplete = order?.status === "order_delivered" || order?.status === "completed";
-  useEffect(() => {
-    if (!isDeliveryComplete) return;
-    if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
-  }, [isDeliveryComplete]);
+  // Pickup sequence + on-screen distance every 10 s: one round at a time (a
+  // tick is skipped while the last one waits), paused in the background, and
+  // refreshed at once on return to the app.
+  const pollSequence = useCallback(
+    () => Promise.all([loadSequence(token, true), refreshLocation()]),
+    [token, loadSequence, refreshLocation]
+  );
+  useSmartPoll(pollSequence, { intervalMs: 10_000, enabled: !!token && !isDeliveryComplete && !pollStopped });
 
   // Payment-step updates from CodCollectionBox (its own fast poll / actions);
   // identity-stable so the box's poll effect isn't restarted every render.
@@ -498,10 +566,24 @@ export default function DeliveryScreen() {
           deliveringRef.current = true;
           setDelivering(true);
           try {
-            await apiFetch(`/delivery-partner/orders/${orderId}/delivered`, { method: "POST" }, token);
+            await apiFetch(`/delivery-partner/orders/${orderId}/delivered`, { method: "POST", ...ANSWER_REQUEST }, token);
             Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
             await loadSequence(token);
           } catch (err: any) {
+            if (shouldReadBack(err)) {
+              // No answer (or a 5xx): the delivery may have been recorded
+              // anyway. Read the order back; if it is delivered, the
+              // delivered screen shows and nothing else needs saying. A
+              // timeout used to show "Request timed out" over a finished
+              // delivery, and a second tap then errored too.
+              const fresh = await loadSequence(token, true);
+              if (fresh && isDeliveredStatus(fresh.order.status)) {
+                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                return;
+              }
+              Alert.alert("Couldn't mark delivered", unconfirmedStepMessage("delivered"));
+              return;
+            }
             // The server says why ("Order must be picked up before…", "Delivery OTP has not been verified…");
             // a fixed message left riders guessing (R3, near-and-now docs/bug-register-2026-12.md).
             Alert.alert("Couldn't mark delivered", err?.error || err?.message || "Failed to update order status.");
@@ -523,7 +605,7 @@ export default function DeliveryScreen() {
     try {
       const res = await apiFetch<{ success: boolean }>(
         `/delivery-partner/orders/${orderId}/verify-delivery-otp`,
-        { method: "POST", body: { otp: deliveryOtp } },
+        { method: "POST", body: { otp: deliveryOtp }, ...ANSWER_REQUEST },
         token
       );
       if (res.success) {
@@ -532,6 +614,17 @@ export default function DeliveryScreen() {
       }
     } catch (e: any) {
       if (e?.retryAfterSeconds) otpRetryCountdown.start(e.retryAfterSeconds);
+      if (shouldReadBack(e)) {
+        // Same as Mark Delivered: look before saying it failed. loadSequence
+        // marks the OTP verified when the server has it so.
+        const fresh = await loadSequence(token, true);
+        if (fresh?.order.delivery_otp_verified) {
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          return;
+        }
+        setOtpErr(unconfirmedStepMessage("otp"));
+        return;
+      }
       setOtpErr(e?.error || e?.message || "Incorrect OTP — ask customer to check their app");
     } finally {
       otpVerifyingRef.current = false;
@@ -544,52 +637,137 @@ export default function DeliveryScreen() {
     openNavigation(order.customer_lat, order.customer_lng);
   };
 
+  // The spinner and error states get the same top bar as the screen, so
+  // there is always a way out: they had none (iOS has no back button), and
+  // opened from a push tap with nothing underneath the screen was a dead end.
+  const stateTopBar = (
+    <View style={styles.topBar}>
+      <TouchableOpacity
+        style={styles.backBtn}
+        onPress={leave}
+        accessibilityRole="button"
+        accessibilityLabel="Back"
+      >
+        <MaterialCommunityIcons name="arrow-left" size={22} color={Colors.text} />
+      </TouchableOpacity>
+      <View style={styles.topBarCenter}>
+        <Text style={styles.topBarTitle}>{order ? `#${order.order_code}` : "Delivery"}</Text>
+      </View>
+    </View>
+  );
+
   // !verificationVerified closes the narrower gap where verificationChecking
   // is already false (cache warm) but the cached result itself says
   // not-yet-verified — see useRiderVerificationGate's own AppState handling
   // for the broader "went stale while backgrounded" case.
   if (!loading && loadError && !order) {
     return (
-      <View style={styles.centered}>
-        <MaterialCommunityIcons name="wifi-alert" size={40} color={Colors.accent} />
-        <Text style={styles.loadErrorText}>Couldn&apos;t load this order</Text>
-        <Text style={styles.loadErrorSub}>Check your connection and try again.</Text>
-        <TouchableOpacity
-          style={styles.loadErrorRetryBtn}
-          onPress={async () => {
-            setLoadError(false);
-            setLoading(true);
-            // `token` may be "" if the initial session read failed — re-read
-            // it instead of firing an unauthenticated request.
-            const t = token || (await getSession())?.token;
-            if (!t) { setLoading(false); setLoadError(true); return; }
-            if (t !== token) setToken(t);
-            loadSequence(t);
-          }}
-        >
-          <Text style={styles.loadErrorRetryText}>Try Again</Text>
-        </TouchableOpacity>
-      </View>
+      <SafeAreaView style={styles.safe}>
+        <View style={styles.responsiveWrap}>
+          {stateTopBar}
+          <View style={styles.centered}>
+            <MaterialCommunityIcons name="wifi-alert" size={40} color={Colors.accent} />
+            <Text style={styles.loadErrorText}>Couldn&apos;t load this order</Text>
+            <Text style={styles.loadErrorSub}>Check your connection and try again.</Text>
+            <TouchableOpacity
+              style={styles.loadErrorRetryBtn}
+              onPress={async () => {
+                setLoadError(false);
+                setLoading(true);
+                // `token` may be "" if the initial session read failed — re-read
+                // it instead of firing an unauthenticated request.
+                const t = token || (await getSession())?.token;
+                if (!t) { setLoading(false); setLoadError(true); return; }
+                if (t !== token) setToken(t);
+                loadSequence(t);
+              }}
+            >
+              <Text style={styles.loadErrorRetryText}>Try Again</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  // The gate never redirects on a failed check, and with no cached verdict
+  // (a cold start from a "new order" push on a weak link) this screen used to
+  // sit on its spinner for good. Same retry state as the tabs layout's.
+  if (!verificationChecking && !verificationVerified && verificationCheckFailed) {
+    return (
+      <SafeAreaView style={styles.safe}>
+        <View style={styles.responsiveWrap}>
+          {stateTopBar}
+          <View style={styles.centered}>
+            <MaterialCommunityIcons name="wifi-alert" size={40} color={Colors.accent} />
+            <Text style={styles.loadErrorText}>Couldn&apos;t verify your account</Text>
+            <Text style={styles.loadErrorSub}>Check your connection and try again.</Text>
+            <TouchableOpacity
+              style={[styles.loadErrorRetryBtn, verifyRetrying && { opacity: 0.7 }]}
+              onPress={() => void retryVerification()}
+              disabled={verifyRetrying}
+              accessibilityRole="button"
+              accessibilityState={{ busy: verifyRetrying, disabled: verifyRetrying }}
+            >
+              {verifyRetrying ? (
+                <ActivityIndicator color={Colors.accentText} size="small" />
+              ) : (
+                <Text style={styles.loadErrorRetryText}>Try Again</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
+      </SafeAreaView>
     );
   }
 
   if (verificationChecking || !verificationVerified || loading || !order) {
     return (
-      <View style={styles.centered}>
-        <ActivityIndicator color={Colors.accent} size="large" />
-      </View>
+      <SafeAreaView style={styles.safe}>
+        <View style={styles.responsiveWrap}>
+          {stateTopBar}
+          <View style={styles.centered}>
+            <ActivityIndicator color={Colors.accent} size="large" />
+          </View>
+        </View>
+      </SafeAreaView>
     );
   }
 
   const nextIdx = stops.findIndex((s) => !s.picked_up);
   const doneCount = stops.filter((s) => s.picked_up).length;
   const isCompleted = isDeliveryComplete;
+  // Nothing left to collect: the header chip turns green ("paid"), like the
+  // paid row in CodCollectionBox. "Collect ₹X" and the raw total stay saffron.
+  const paidState =
+    order.amount_to_collect != null &&
+    (order.amount_to_collect <= 0 ||
+      order.cod_collection?.status === "paid_upi" ||
+      order.cod_collection?.status === "cash_collected");
 
   return (
     <SafeAreaView style={styles.safe}>
+      <Stack.Screen options={{ gestureEnabled: !requestInFlight }} />
+      {/* With edge-to-edge Android no longer resizes the window, so the
+          doorstep OTP and pickup code fields stayed under the keyboard.
+          KeyboardAvoidingView measures its own frame relative to its parent,
+          so it must sit directly under the SafeAreaView: nested below the
+          top bar its padding came out short by the bar and banner heights.
+          Android only: iOS already uses automaticallyAdjustKeyboardInsets on
+          the ScrollView, and doing both left blank scroll space under the content. */}
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === "android" ? "padding" : undefined}
+      >
       <View style={styles.responsiveWrap}>
       <View style={styles.topBar}>
-        <TouchableOpacity style={styles.backBtn} onPress={() => router.back()}>
+        <TouchableOpacity
+          style={[styles.backBtn, requestInFlight && { opacity: 0.4 }]}
+          onPress={leave}
+          disabled={requestInFlight}
+          accessibilityRole="button"
+          accessibilityLabel="Back"
+        >
           <MaterialCommunityIcons name="arrow-left" size={22} color={Colors.text} />
         </TouchableOpacity>
         <View style={styles.topBarCenter}>
@@ -599,8 +777,8 @@ export default function DeliveryScreen() {
           </Text>
         </View>
         {!isCompleted && (
-          <View style={styles.amountBadge}>
-            <Text style={styles.amountText}>
+          <View style={[styles.amountBadge, paidState && styles.amountBadgePaid]}>
+            <Text style={[styles.amountText, paidState && styles.amountTextPaid]}>
               {order.amount_to_collect == null
                 ? `₹${order.total_amount}`
                 : order.amount_to_collect <= 0
@@ -617,10 +795,11 @@ export default function DeliveryScreen() {
 
       {pollStale && !isCompleted && (
         <View style={styles.staleBanner}>
-          <MaterialCommunityIcons name="wifi-alert" size={14} color={Colors.warning} />
+          <MaterialCommunityIcons name="wifi-alert" size={14} color={Colors.warningText} />
           <Text style={styles.staleBannerText}>Connection issue — this screen may be showing outdated info</Text>
         </View>
       )}
+      {!isCompleted && <RideWeatherWarning />}
 
       <Animated.View style={{ flex: 1, opacity: fadeAnim, transform: [{ translateY: slideAnim }] }}>
         <ScrollView
@@ -643,18 +822,18 @@ export default function DeliveryScreen() {
                 <MaterialCommunityIcons name="check-circle" size={52} color={Colors.success} />
               </View>
               <Text style={styles.completedTitle}>Order Delivered!</Text>
-              <TouchableOpacity
+              <PressableScale
                 style={styles.primaryBtn}
-                // dismissTo, not replace: this screen sits on top of the tabs,
+                // openHome (dismissTo), not replace: this screen sits on top of the tabs,
                 // and replace() swapped it for a SECOND copy of the tabs while
                 // the first stayed mounted underneath. Every finished delivery
                 // added another Home, each with its own GPS watcher and polls,
                 // and the back button walked through them one by one.
-                onPress={() => router.dismissTo("/(tabs)/home")}
+                onPress={openHome}
               >
                 <MaterialCommunityIcons name="home" size={18} color={Colors.accentText} />
                 <Text style={styles.primaryBtnText}>Back to Home</Text>
-              </TouchableOpacity>
+              </PressableScale>
             </View>
           )}
 
@@ -682,8 +861,10 @@ export default function DeliveryScreen() {
                     token={token}
                     isNext={!order.all_picked_up && i === nextIdx}
                     onDone={() => loadSequence(token, true)}
+                    readBack={() => loadSequence(token, true)}
                     driverLat={driverLat}
                     driverLng={driverLng}
+                    onBusyChange={markBusy}
                   />
                 ))}
 
@@ -775,6 +956,7 @@ export default function DeliveryScreen() {
                       amount={order.amount_to_collect!}
                       collection={order.cod_collection}
                       onChange={onCodChange}
+                      onBusyChange={markCodBusy}
                     />
                   ) : null}
 
@@ -783,21 +965,24 @@ export default function DeliveryScreen() {
                       <MaterialCommunityIcons name="navigation-variant" size={16} color={Colors.accent} />
                       <Text style={styles.navBtnText}>Navigate</Text>
                     </TouchableOpacity>
-                    <TouchableOpacity
-                      style={[styles.primaryBtn, styles.primaryBtnFlex, (!otpVerified || delivering || codStepPending) && styles.primaryBtnDisabled]}
+                    <PressableScale
+                      containerStyle={styles.primaryBtnFlex}
+                      style={[styles.primaryBtn, (!otpVerified || delivering || codStepPending) && styles.primaryBtnDisabled]}
                       onPress={markDelivered}
                       disabled={!otpVerified || delivering || codStepPending}
-                      activeOpacity={0.8}
+                      accessibilityState={{ busy: delivering, disabled: !otpVerified || delivering || codStepPending }}
                     >
                       {delivering ? (
                         <ActivityIndicator color={Colors.accentText} size="small" />
                       ) : (
                         <>
                           <MaterialCommunityIcons name="check-circle" size={18} color={Colors.accentText} />
-                          <Text style={styles.primaryBtnText}>Mark Delivered</Text>
+                          <Text style={styles.primaryBtnText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
+                            Mark Delivered
+                          </Text>
                         </>
                       )}
-                    </TouchableOpacity>
+                    </PressableScale>
                   </View>
                 </View>
               )}
@@ -814,6 +999,7 @@ export default function DeliveryScreen() {
         </ScrollView>
       </Animated.View>
       </View>
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
@@ -827,28 +1013,20 @@ const styles = StyleSheet.create({
   loadErrorRetryBtn: { marginTop: 20, backgroundColor: Colors.accent, borderRadius: BorderRadius.md, paddingVertical: 10, paddingHorizontal: 24 },
   loadErrorRetryText: { color: Colors.accentText, fontWeight: "700", fontSize: 14 },
 
+  // Same bar, back button and title as components/ScreenHeader (stack).
   topBar: {
     flexDirection: "row",
     alignItems: "center",
     gap: Spacing.sm,
     paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.md,
+    paddingVertical: Spacing.sm,
     borderBottomWidth: 1,
     borderBottomColor: Colors.border,
     backgroundColor: Colors.card,
   },
-  backBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: Colors.surface,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    alignItems: "center",
-    justifyContent: "center",
-  },
+  backBtn: { width: 44, height: 44, borderRadius: BorderRadius.md, alignItems: "center", justifyContent: "center" },
   topBarCenter: { flex: 1 },
-  topBarTitle: { color: Colors.text, fontSize: 16, fontWeight: "700" },
+  topBarTitle: { ...Typography.heading, color: Colors.text },
   topBarSub: { color: Colors.textMuted, fontSize: 12, marginTop: 1 },
   amountBadge: {
     backgroundColor: Colors.accentLight,
@@ -856,9 +1034,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderWidth: 1,
-    borderColor: Colors.accent + "40",
+    borderColor: Colors.accentBorder,
   },
-  amountText: { color: Colors.accent, fontSize: 14, fontWeight: "700" },
+  amountText: { color: Colors.accentInk, fontSize: 14, fontWeight: "700" },
+  // Paid / prepaid / cash collected: green, like the paid row in the card below.
+  amountBadgePaid: { backgroundColor: Colors.successLight, borderColor: Colors.successBorder },
+  amountTextPaid: { color: Colors.successText },
 
   staleBanner: {
     flexDirection: "row",
@@ -868,7 +1049,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.md,
     paddingVertical: 8,
   },
-  staleBannerText: { color: Colors.warning, fontSize: 12, fontWeight: "600", flex: 1 },
+  staleBannerText: { color: Colors.warningText, fontSize: 12, fontWeight: "600", flex: 1 },
 
   scroll: { flex: 1 },
   scrollContent: { padding: Spacing.lg, gap: Spacing.md, paddingBottom: 140 },
@@ -886,8 +1067,8 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     overflow: "hidden",
   },
-  stopCardDone: { borderColor: Colors.success + "60", backgroundColor: Colors.successLight + "40" },
-  stopCardNext: { borderColor: Colors.accent + "60", backgroundColor: Colors.accentLight },
+  stopCardDone: { borderColor: Colors.successBorder, backgroundColor: Colors.successLight },
+  stopCardNext: { borderColor: Colors.accentBorder, backgroundColor: Colors.accentLight },
   stopCardPending: { borderColor: Colors.border, backgroundColor: Colors.surface },
 
   stopHeader: {
@@ -896,7 +1077,7 @@ const styles = StyleSheet.create({
     gap: Spacing.sm,
     padding: Spacing.md,
   },
-  stopHeaderDone: { backgroundColor: Colors.success + "20" },
+  stopHeaderDone: { backgroundColor: Colors.successLight },
   stopHeaderNext: { backgroundColor: Colors.accent + "15" },
   stopHeaderPending: { backgroundColor: Colors.surfaceLight },
 
@@ -926,7 +1107,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 2,
   },
-  stopDistText: { color: Colors.accent, fontSize: 11, fontWeight: "700" },
+  stopDistText: { color: Colors.accentInk, fontSize: 11, fontWeight: "700" },
 
   stopHeaderActions: { flexDirection: "row", gap: 6 },
   stopIconBtn: {
@@ -957,7 +1138,7 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingVertical: 2,
   },
-  stopItemQty: { color: Colors.accent, fontSize: 13, fontWeight: "700", minWidth: 40 },
+  stopItemQty: { color: Colors.accentInk, fontSize: 13, fontWeight: "700", minWidth: 40 },
   stopItemName: { color: Colors.textSecondary, fontSize: 13, flex: 1 },
 
   codeSection: {
@@ -980,7 +1161,7 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     letterSpacing: 8,
     color: Colors.text,
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
   },
   verifyBtn: {
     paddingHorizontal: 20,
@@ -989,16 +1170,16 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.accent,
     alignItems: "center",
     justifyContent: "center",
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.3,
+    shadowOpacity: 0.15,
     shadowRadius: 6,
     elevation: 3,
   },
   verifyBtnDisabled: { opacity: 0.5 },
   verifyBtnText: { color: Colors.accentText, fontSize: 15, fontWeight: "700" },
   codeErrRow: { flexDirection: "row", alignItems: "center", gap: 4 },
-  codeErrText: { color: Colors.danger, fontSize: 13 },
+  codeErrText: { color: Colors.dangerText, fontSize: 13 },
 
   waitingSection: {
     flexDirection: "row",
@@ -1017,13 +1198,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.md,
     paddingBottom: Spacing.sm,
   },
-  stopDoneText: { color: Colors.success, fontSize: 12, fontWeight: "600" },
+  stopDoneText: { color: Colors.successText, fontSize: 12, fontWeight: "600" },
 
   deliveryCard: {
     backgroundColor: Colors.card,
     borderRadius: BorderRadius.lg,
     borderWidth: 1.5,
-    borderColor: Colors.accent + "40",
+    borderColor: Colors.accentBorder,
     padding: Spacing.lg,
     gap: Spacing.md,
     shadowColor: Colors.shadow,
@@ -1070,7 +1251,7 @@ const styles = StyleSheet.create({
     textAlign: "center",
   },
   deliveryOtpErrRow: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 4 },
-  deliveryOtpErrText: { color: Colors.danger, fontSize: 12 },
+  deliveryOtpErrText: { color: Colors.dangerText, fontSize: 12 },
   deliveryOtpVerifiedRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -1078,20 +1259,21 @@ const styles = StyleSheet.create({
     marginTop: Spacing.md,
     padding: Spacing.sm,
     borderRadius: BorderRadius.sm,
-    backgroundColor: Colors.success + "18",
+    backgroundColor: Colors.successLight,
   },
-  deliveryOtpVerifiedText: { color: Colors.success, fontSize: 13, fontWeight: "700" },
+  deliveryOtpVerifiedText: { color: Colors.successText, fontSize: 13, fontWeight: "700" },
   deliveryActions: { flexDirection: "row", gap: Spacing.sm, marginTop: Spacing.md },
   navBtn: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingHorizontal: Spacing.md,
+    // Narrow, so "Mark Delivered" beside it fits on one line at 360dp.
+    paddingHorizontal: Spacing.sm,
     height: 50,
     borderRadius: BorderRadius.md,
     borderWidth: 1,
     borderColor: Colors.border,
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
   },
   navBtnText: { color: Colors.text, fontSize: 14, fontWeight: "600" },
   primaryBtn: {
@@ -1103,9 +1285,9 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
     height: 50,
     paddingHorizontal: Spacing.md,
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.3,
+    shadowOpacity: 0.15,
     shadowRadius: 6,
     elevation: 4,
   },

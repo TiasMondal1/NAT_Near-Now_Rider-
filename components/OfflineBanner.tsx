@@ -49,7 +49,7 @@ export default function OfflineBanner({ offline }: { offline: boolean }) {
       importantForAccessibility={offline ? "yes" : "no-hide-descendants"}
     >
       <View style={styles.content}>
-        <MaterialCommunityIcons name="wifi-off" size={14} color="#fff" />
+        <MaterialCommunityIcons name="wifi-off" size={14} color={Colors.accentText} />
         <Text style={styles.text}>No internet connection</Text>
       </View>
     </Animated.View>
@@ -73,7 +73,7 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   text: {
-    color: "#fff",
+    color: Colors.accentText,
     fontSize: 13,
     fontWeight: "600",
   },

@@ -21,7 +21,7 @@ into the app bundle, so never put a secret there.
 | `EXPO_PUBLIC_SUPABASE_URL`, `EXPO_PUBLIC_SUPABASE_ANON_KEY` | Realtime subscriptions and signed-URL photo uploads |
 | `EXPO_PUBLIC_GOOGLE_MAPS_API_KEY` | Native maps |
 | `EXPO_PUBLIC_SENTRY_DSN` | Optional. Crash reporting is off when unset |
-| `EXPO_PUBLIC_ENV` | Optional. `preview` marks a tester build that includes the developer tools. Release builds set it themselves (see Building) |
+| `EXPO_PUBLIC_ENV` | Optional. `preview` marks a tester build (Sentry environment). Release builds set it themselves (see Building) |
 
 Without the Supabase values the app still starts and runs on polling alone;
 live updates and profile-photo uploads are off.
@@ -45,7 +45,7 @@ npm test
 | `constants/` | `api.ts` (fetch wrapper), `config.ts` (env), `theme.ts` |
 | `session.ts` | Session storage. Auth token lives in SecureStore, everything else in AsyncStorage |
 | `plugins/` | Expo config plugins for release signing, ABI splits, tablet manifest |
-| `scripts/` | Local Android build helpers and the plain-Node checks (`check-order-polling.mjs`, `check-dev-tools.mjs`) |
+| `scripts/` | Local Android build helpers and the plain-Node checks (`check-*.mjs`, run by `npm test`) |
 
 ## How the important bits work
 
@@ -99,17 +99,23 @@ and falls back to the list in `constants/config.ts`.
 
 ## Developer tools
 
-Testing aids for dev clients and tester builds. A production build does not
-contain them: `DEV_TOOLS_AVAILABLE` (`lib/devTools.ts`, rule in
-`lib/devToolsRules.ts`) is true only in a dev client or a release built with
-`EXPO_PUBLIC_ENV=preview`.
+Testing and support aids. **Every build carries them, production included**
+(`DEV_TOOLS_IN_BUILD` in `lib/devToolsRules.ts`), so support can diagnose a
+rider's Play install without a separate build.
 
-They start hidden. Tap the build number seven times — at the bottom of the
-Profile tab, or at the bottom of the login screen — then enter the developer
-tools password, and a **Developer tools** entry appears next to it. The
-password is not written in this repository (only its hash, in
-`lib/devToolsRules.ts`); ask the team for it. The switch at the bottom of the tools screen hides
-them again.
+They start locked on every phone. Tap the build number seven times — at the
+bottom of the Profile tab, or at the bottom of the login screen — then enter
+the developer tools password, and a **Developer tools** entry appears next to
+it. The password is not written in this repository (only its salted hash, in
+`lib/devToolsRules.ts`); ask the team for it. Five wrong passwords in a row
+lock the prompt for a minute, also across restarts. The switch at the bottom of
+the tools screen locks them again (and removes a running demo order).
+
+The unlocked state is per phone (AsyncStorage `dev_tools_enabled_v2`; an old
+preview build's v1 flag is ignored). The screens (`/dev-tools`, `/dev-log`)
+render nothing and leave while locked, also when opened by deep link
+(`nearandnow-delivery://dev-tools`), and the demo login and demo orders work
+only while unlocked.
 
 | Tool | What it does |
 |---|---|
@@ -117,6 +123,9 @@ them again.
 | Functional checks | Runs every check in `lib/diagnostics.ts` and lists pass / look at / failed: connection, backend, each endpoint the tabs read, Realtime, location permission and GPS, the background task, notification permission, channel and push token. Read-only |
 | Demo order | A pretend delivery (`lib/demoDelivery.ts`) that runs through the real screens: offer on Home, accept, two pickups (code `1234`, then a store that confirms by itself), delivery OTP `4321`, payment, Mark Delivered. Scenarios: COD paid by UPI QR, COD in cash (QR expires), prepaid, and an offer another rider takes first. Three wrong codes show the retry countdown; cancelling after accepting shows the "order was cancelled" path. Go online on Home to see the offer |
 | Test notification | A local notification on the order-alert channel with the order sound. The demo order rings the repeating order ring on Home |
+| App health | Last answer of the offers and active-order polls, last push the app saw, last failure, request counts, notification and location permission, location sharing service, ringing now. Read from memory once a second while open; no requests |
+| Fix a stuck app | Ping server (`/health`), refresh offers and orders, stop ringing and clear alerts, reset location sharing, re-register for pushes, clear cached data. Each runs only when tapped and is noted in the activity log |
+| Activity log | View (`/dev-log`, filter by kind), share, report a problem |
 | Crash handling | Throws during render to show the crash screen and its Retry; sends a test report when Sentry is on |
 | Saved demo login | Stores the current real login so the login screen can restore it without another OTP SMS |
 
@@ -127,6 +136,30 @@ to start while a real delivery is in progress, and real active orders are always
 listed first. `npm test` covers the rules and the whole demo flow
 (`scripts/check-dev-tools.mjs`).
 
+### Activity log, problem reports and crash reports
+
+- **Activity log** (`lib/diagnosticsLog.ts`, rules in `lib/diagnosticsRules.ts`):
+  the last 300 short lines, kept on the phone only (AsyncStorage
+  `diagnostics_log_v1`, saved at most every 20 s and when the app goes to the
+  background). A successful GET or location send is only counted; failures,
+  slow requests (3 s or more) and other changes (accept, go online, mark
+  delivered…) are logged, with the route templated (no ids, numbers or
+  queries). Also: pushes received and tapped, the order ring, location sharing
+  start/stop and whether its service really started, push registration,
+  errors. Never: tokens, request bodies (so no OTPs, pickup codes or amounts),
+  phone numbers, names, addresses or coordinates.
+- **Report a problem** (Profile, developer tools): one Sentry event with the
+  log attached, at most one per 2 minutes. Without Sentry (no DSN, or a dev
+  client) the text opens in the share sheet instead.
+- **Automatic crash report**: after a fatal JS error, the "Something went
+  wrong" screen or a native crash Sentry saw, the next start sends a report
+  to Sentry 4 s after launch, without asking, and shows a short banner. At
+  most 3 a day per phone.
+
+Unlike the shopkeeper app, rider reports do not appear in the admin panel's
+support inbox: the backend has no delivery-partner route for support
+messages yet (only `POST /store-owner/support-messages`).
+
 ## Building
 
 Play releases go through EAS; `eas.json` uses remote version codes with
@@ -136,7 +169,7 @@ builds.
 ```bash
 npm run prebuild:android
 npm run build:apk                     # production APK (or build:aab for Play)
-npm run build:apk -- --env=preview    # tester APK with the developer tools
+npm run build:apk -- --env=preview    # tester APK (Sentry environment "preview")
 ```
 
 A local release is a production build unless `--env=preview` is passed, whatever

@@ -9,13 +9,87 @@ export const DEV_TOOLS_TAPS_TO_UNLOCK = 7;
 export const DEV_TOOLS_TAP_WINDOW_MS = 2000;
 
 /**
- * Whether this build contains developer tools at all: a dev client, or a
- * release built with EXPO_PUBLIC_ENV=preview (the EAS "preview" profile, or
- * `npm run build:apk -- --env=preview`). Every other release, production
- * included, has no entry point, however many times the build number is tapped.
+ * Every build carries the developer tools, production included (2026-12, the
+ * same decision as the shopkeeper app): support has to diagnose real riders'
+ * Play installs without a separate build. They stay hidden on each phone until
+ * the build number is tapped 7 times and the password below is entered, and
+ * every screen and helper checks the per-phone unlocked flag, never only this.
+ * Set to false to take the tools out of every build again.
  */
-export function devToolsAvailable(environment: string | null | undefined, isDevBuild: boolean): boolean {
-  return isDevBuild || environment === "preview";
+export const DEV_TOOLS_IN_BUILD: boolean = true;
+
+// ─── Unlocked on this phone ──────────────────────────────────────────────────
+
+/**
+ * v2: the tools moved into production builds, so an "on" flag left by an old
+ * preview build (v1) is ignored and every phone starts locked.
+ */
+export const DEV_TOOLS_ENABLED_KEY = "dev_tools_enabled_v2";
+
+/** The bit of AsyncStorage the flag and the password lock use; injected so plain Node can test them. */
+export type KeyValueStorage = {
+  getItem(key: string): Promise<string | null>;
+  setItem(key: string, value: string): Promise<void>;
+};
+
+export type DevToolsFlag = {
+  /** Unlocked on this phone? Reads storage once (one shared read), then memory. */
+  isEnabled(): Promise<boolean>;
+  /** Synchronous answer for code that cannot wait; false until the first read finished. */
+  unlockedNow(): boolean;
+  set(v: boolean): Promise<void>;
+  onChange(listener: (v: boolean) => void): () => void;
+};
+
+export function createDevToolsFlag(storage: KeyValueStorage, inBuild: boolean = DEV_TOOLS_IN_BUILD): DevToolsFlag {
+  let mem: boolean | null = null;
+  let loading: Promise<boolean> | null = null;
+  const listeners = new Set<(v: boolean) => void>();
+
+  return {
+    isEnabled() {
+      if (!inBuild) return Promise.resolve(false);
+      if (mem != null) return Promise.resolve(mem);
+      if (!loading) {
+        loading = storage
+          .getItem(DEV_TOOLS_ENABLED_KEY)
+          .then((raw) => raw === "1")
+          .catch(() => false)
+          .then((v) => {
+            // A set() while the read was in flight wins over the stored value.
+            if (mem == null) mem = v;
+            loading = null;
+            return mem;
+          });
+      }
+      return loading;
+    },
+    unlockedNow() {
+      return inBuild && mem === true;
+    },
+    async set(v) {
+      if (!inBuild) return;
+      mem = v;
+      listeners.forEach((l) => {
+        try {
+          l(v);
+        } catch {
+          // One listener failing must not stop the others or the save.
+        }
+      });
+      try {
+        await storage.setItem(DEV_TOOLS_ENABLED_KEY, v ? "1" : "0");
+      } catch {
+        // The in-memory flag still applies for this run.
+      }
+    },
+    onChange(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
 }
 
 export type UnlockTaps = { count: number; lastAt: number };
@@ -36,14 +110,115 @@ export function registerUnlockTap(prev: UnlockTaps, now: number): UnlockTaps & {
  * appear in the code, the tests or the docs. To change it:
  *   node -e "console.log(require('crypto').createHash('sha256').update('near-now-rider-dev-tools:' + 'NEW PASSWORD').digest('hex'))"
  *
- * This keeps a curious tester out; it is not strong security. The tools are
- * absent from production builds altogether, which is the real protection.
+ * Since the tools ship in production builds, this password is all that stands
+ * between a rider and them. It is checked on the phone against a hash in the
+ * app's code, so it stops a curious user, not a determined one who extracts
+ * the bundle. That is acceptable because the tools act only on the phone they
+ * run on (demo orders and the demo login never reach the server), and the
+ * prompt locks for a minute after repeated wrong tries (below).
  */
 const DEV_TOOLS_PASSWORD_SALT = "near-now-rider-dev-tools:";
 const DEV_TOOLS_PASSWORD_SHA256 = "e6eda5a2e0d4fcc1231c7832a56df2d8f2f2a28a9fa0b6be1b96c4298d100fae";
 
 export function isDevToolsPassword(input: string): boolean {
   return sha256Hex(DEV_TOOLS_PASSWORD_SALT + input) === DEV_TOOLS_PASSWORD_SHA256;
+}
+
+// ─── Wrong tries ─────────────────────────────────────────────────────────────
+
+/** Wrong passwords in a row before the prompt locks. */
+export const MAX_WRONG_TRIES = 5;
+/** How long the prompt stays locked after MAX_WRONG_TRIES. */
+export const PASSWORD_LOCK_MS = 60_000;
+/** Saved on the phone, so closing and reopening the app does not give fresh tries. */
+export const PASSWORD_LOCK_KEY = "dev_tools_pw_lock_v1";
+
+export type PasswordLock = { wrongTries: number; lockedUntil: number };
+export type PasswordResult = "ok" | "wrong" | "locked";
+
+/** Milliseconds the prompt stays locked; 0 when it can be tried. */
+export function lockRemainingMs(state: PasswordLock, now: number): number {
+  return state.lockedUntil > now ? state.lockedUntil - now : 0;
+}
+
+/**
+ * One try. The MAX_WRONG_TRIES-th wrong one in a row locks the prompt for
+ * PASSWORD_LOCK_MS; while locked nothing is checked.
+ */
+export function tryPassword(
+  state: PasswordLock,
+  correct: boolean,
+  now: number
+): { result: PasswordResult; next: PasswordLock } {
+  if (lockRemainingMs(state, now) > 0) return { result: "locked", next: state };
+  if (correct) return { result: "ok", next: { wrongTries: 0, lockedUntil: 0 } };
+  const wrongTries = state.wrongTries + 1;
+  if (wrongTries >= MAX_WRONG_TRIES) return { result: "locked", next: { wrongTries: 0, lockedUntil: now + PASSWORD_LOCK_MS } };
+  return { result: "wrong", next: { wrongTries, lockedUntil: state.lockedUntil } };
+}
+
+/**
+ * Merge a saved lock into the current one. Math.max, so a slow storage read
+ * that lands after some wrong tries cannot reset the count; the lock is capped
+ * at PASSWORD_LOCK_MS from now, so a phone clock set back cannot lock it for
+ * days; a saved count never locks by itself.
+ */
+export function restoreLock(current: PasswordLock, savedRaw: string | null, now: number): PasswordLock {
+  type Saved = { wrongTries?: unknown; lockedUntil?: unknown };
+  let saved: Saved | null = null;
+  try {
+    const parsed: unknown = savedRaw ? JSON.parse(savedRaw) : null;
+    if (parsed && typeof parsed === "object") saved = parsed as Saved;
+  } catch {
+    // Corrupt: keep the current state.
+  }
+  if (!saved) return current;
+  const tries = typeof saved.wrongTries === "number" && saved.wrongTries > 0 ? Math.min(saved.wrongTries, MAX_WRONG_TRIES - 1) : 0;
+  const until = typeof saved.lockedUntil === "number" ? Math.min(saved.lockedUntil, now + PASSWORD_LOCK_MS) : 0;
+  return { wrongTries: Math.max(current.wrongTries, tries), lockedUntil: Math.max(current.lockedUntil, until) };
+}
+
+export type PasswordGuard = {
+  /** Reads the saved tries and lock once; safe to call again. */
+  load(now?: number): Promise<void>;
+  remainingMs(now?: number): number;
+  attempt(input: string, now?: number): PasswordResult;
+};
+
+/** The password prompt's state, saved after every wrong try and cleared on success. */
+export function createPasswordGuard(
+  storage: KeyValueStorage,
+  check: (input: string) => boolean = isDevToolsPassword
+): PasswordGuard {
+  let state: PasswordLock = { wrongTries: 0, lockedUntil: 0 };
+  let loaded: Promise<void> | null = null;
+  const save = () => {
+    void storage.setItem(PASSWORD_LOCK_KEY, JSON.stringify(state)).catch(() => {});
+  };
+  return {
+    load(now = Date.now()) {
+      if (!loaded) {
+        loaded = storage
+          .getItem(PASSWORD_LOCK_KEY)
+          .then((raw) => {
+            state = restoreLock(state, raw, now);
+          })
+          .catch(() => {});
+      }
+      return loaded;
+    },
+    remainingMs(now = Date.now()) {
+      return lockRemainingMs(state, now);
+    },
+    attempt(input, now = Date.now()) {
+      const before = state;
+      // Not hashed at all while locked.
+      const { result, next } = tryPassword(state, lockRemainingMs(state, now) > 0 ? false : check(input), now);
+      state = next;
+      if (next.wrongTries !== before.wrongTries || next.lockedUntil !== before.lockedUntil) save();
+      return result;
+    },
+  };
 }
 
 const SHA256_K = [

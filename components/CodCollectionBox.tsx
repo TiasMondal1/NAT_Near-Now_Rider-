@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator, Alert, Image } from "react-native";
 import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Colors, Spacing, BorderRadius } from "../constants/theme";
-import { apiFetch } from "../constants/api";
+import { ANSWER_REQUEST, apiFetch, type RequestOptions } from "../constants/api";
+import { useSmartPoll } from "../lib/useSmartPoll";
+import { shouldReadBack, unconfirmedStepMessage } from "../lib/orderAnswerRules";
 
 /**
  * Doorstep payment step for a cash-on-delivery amount: show the customer a
@@ -27,7 +29,16 @@ export const isCodSettled = (c?: CodCollection | null) => c?.status === "paid_up
 // amount_to_collect comes back from the POSTs only; the status poll skips it.
 type CodResponse = { success: boolean; amount_to_collect?: number; cod_collection: CodCollection };
 
-const POLL_MS = 3000;
+// 4 s (was 3 s) with an 8 s wait, one request at a time: during a stall the
+// 3 s poll with a 15 s timeout alone stacked ~5 requests, the whole per-host
+// connection limit, so "Yes, collected" / "Mark delivered" queued behind it.
+const POLL_MS = 4000;
+const COD_POLL_REQUEST: Readonly<RequestOptions> = Object.freeze({
+  timeoutMs: 8_000,
+  retries: 0,
+  retryOnTimeout: false,
+  slowLinkTimeoutMs: 20_000,
+});
 const QR_EXPIRY_GRACE_MS = 90_000;
 
 function fmtSeconds(total: number) {
@@ -42,6 +53,7 @@ export default function CodCollectionBox({
   amount,
   collection,
   onChange,
+  onBusyChange,
 }: {
   orderId: string;
   token: string;
@@ -49,6 +61,8 @@ export default function CodCollectionBox({
   collection: CodCollection;
   /** Must be stable (useCallback) — it is an effect dependency. */
   onChange: (c: CodCollection) => void;
+  /** Tells the delivery screen a QR/cash request is in flight, so back waits for it. */
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const [busy, setBusy] = useState<"qr" | "cash" | null>(null);
   // Synchronous double-tap guard, same reason as the OTP verify button's ref.
@@ -74,32 +88,36 @@ export default function CodCollectionBox({
   const inGrace = showingQr && expired && now - closeByMs < QR_EXPIRY_GRACE_MS;
 
   // Countdown tick + payment-status poll, only while a live QR is on screen.
+  const qrLive = showingQr && (!expired || inGrace);
   useEffect(() => {
-    if (!showingQr || (expired && !inGrace)) return;
+    if (!qrLive) return;
     const tick = setInterval(() => setNow(Date.now()), 1000);
-    const poll = setInterval(async () => {
-      try {
-        const res = await apiFetch<CodResponse>(`/delivery-partner/orders/${orderId}/cod`, {}, token, 0);
-        if (res.cod_collection.status === "paid_upi") {
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        }
-        onChange(res.cod_collection);
-      } catch {
-        /* the next tick retries */
+    return () => clearInterval(tick);
+  }, [qrLive]);
+  const pollPayment = useCallback(async () => {
+    try {
+      const res = await apiFetch<CodResponse>(`/delivery-partner/orders/${orderId}/cod`, { ...COD_POLL_REQUEST }, token);
+      if (res.cod_collection.status === "paid_upi") {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       }
-    }, POLL_MS);
-    return () => {
-      clearInterval(tick);
-      clearInterval(poll);
-    };
-  }, [showingQr, expired, inGrace, orderId, token, onChange]);
+      onChange(res.cod_collection);
+    } catch {
+      /* the next tick retries */
+    }
+  }, [orderId, token, onChange]);
+  useSmartPoll(pollPayment, { intervalMs: POLL_MS, enabled: qrLive });
 
   const run = async (kind: "qr" | "cash") => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(kind);
+    onBusyChange?.(true);
     try {
-      const res = await apiFetch<CodResponse>(`/delivery-partner/orders/${orderId}/cod/${kind}`, { method: "POST" }, token, 0);
+      const res = await apiFetch<CodResponse>(
+        `/delivery-partner/orders/${orderId}/cod/${kind}`,
+        { method: "POST", ...ANSWER_REQUEST },
+        token
+      );
       setImageFailed(false);
       setNow(Date.now());
       onChange(res.cod_collection);
@@ -107,26 +125,70 @@ export default function CodCollectionBox({
     } catch (e: any) {
       // 409 on cash = the customer already paid the QR; the body says so.
       if (e?.cod_collection) onChange(e.cod_collection);
-      Alert.alert(kind === "qr" ? "Couldn't show the QR" : "Couldn't record cash", e?.error || e?.message || "Please try again.");
+      const title = kind === "qr" ? "Couldn't show the QR" : "Couldn't record cash";
+      if (!e?.cod_collection && shouldReadBack(e)) {
+        // No answer (or a 5xx): the cash may be recorded, or the QR made,
+        // anyway. Read the payment step once before saying it failed.
+        try {
+          const res = await apiFetch<CodResponse>(`/delivery-partner/orders/${orderId}/cod`, { ...COD_POLL_REQUEST }, token);
+          setImageFailed(false);
+          setNow(Date.now());
+          onChange(res.cod_collection);
+          const c = res.cod_collection;
+          const done = kind === "cash" ? isCodSettled(c) : c.status === "awaiting" && !!c.qr_image_url;
+          if (done) {
+            if (kind === "cash") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            return;
+          }
+        } catch {
+          // Fall through to the unconfirmed message.
+        }
+        // A 5xx from the QR call has a useful sentence ("collect cash or try again").
+        const serverWords = typeof e?.status === "number" && e?.error ? e.error : undefined;
+        Alert.alert(title, serverWords ?? unconfirmedStepMessage(kind));
+        return;
+      }
+      Alert.alert(title, e?.error || e?.message || "Please try again.");
     } finally {
       busyRef.current = false;
       setBusy(null);
+      onBusyChange?.(false);
     }
   };
 
+  // One confirm at a time: two quick taps opened two dialogs, and confirming
+  // both recorded the cash twice (the second showed an error over a success).
+  // Same pattern as the delivery screen's Mark Delivered confirm.
+  const confirmOpenRef = useRef(false);
   const confirmCash = () => {
+    if (busyRef.current || confirmOpenRef.current) return;
+    confirmOpenRef.current = true;
+    const closeConfirm = () => {
+      confirmOpenRef.current = false;
+    };
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    Alert.alert("Cash received?", `Confirm you collected ₹${due} in cash from the customer.`, [
-      { text: "Cancel", style: "cancel" },
-      { text: "Yes, collected", onPress: () => run("cash") },
-    ]);
+    Alert.alert(
+      "Cash received?",
+      `Confirm you collected ₹${due} in cash from the customer.`,
+      [
+        { text: "Cancel", style: "cancel", onPress: closeConfirm },
+        {
+          text: "Yes, collected",
+          onPress: () => {
+            closeConfirm();
+            void run("cash");
+          },
+        },
+      ],
+      { onDismiss: closeConfirm }
+    );
   };
 
   if (collection.status === "paid_upi") {
     return (
-      <View style={[styles.settledRow, { backgroundColor: Colors.success + "18" }]}>
+      <View style={[styles.settledRow, { backgroundColor: Colors.successLight }]}>
         <MaterialCommunityIcons name="check-decagram" size={16} color={Colors.success} />
-        <Text style={[styles.settledText, { color: Colors.success }]}>Paid ₹{due} by UPI — don&apos;t take cash</Text>
+        <Text style={[styles.settledText, { color: Colors.successText }]}>Paid ₹{due} by UPI — don&apos;t take cash</Text>
       </View>
     );
   }
@@ -238,7 +300,9 @@ const styles = StyleSheet.create({
   title: { color: Colors.text, fontSize: 14, fontWeight: "800" },
   body: { color: Colors.textSecondary, fontSize: 13, lineHeight: 18 },
   qrWrap: { alignItems: "center", gap: Spacing.sm },
-  qrImage: { width: "100%", maxWidth: 300, aspectRatio: 1, backgroundColor: Colors.bg, borderRadius: BorderRadius.sm },
+  // Pure white, not a theme colour: UPI apps scan this, and a cream quiet
+  // zone lowers the contrast they read.
+  qrImage: { width: "100%", maxWidth: 300, aspectRatio: 1, backgroundColor: "#FFFFFF", borderRadius: BorderRadius.sm },
   qrHint: { color: Colors.text, fontSize: 13, fontWeight: "600", textAlign: "center" },
   waitingRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   waitingText: { color: Colors.textSecondary, fontSize: 12 },
@@ -264,7 +328,7 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
     borderWidth: 1,
     borderColor: Colors.border,
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
   },
   secondaryBtnText: { color: Colors.text, fontSize: 14, fontWeight: "600" },
   btnDisabled: { opacity: 0.5 },

@@ -10,13 +10,15 @@ import {
   Platform,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter, useFocusEffect } from "expo-router";
+import { useFocusEffect } from "expo-router";
 import Constants from "expo-constants";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Colors, Spacing, BorderRadius } from "../constants/theme";
+import { ScreenHeader } from "../components/ScreenHeader";
 import { apiFetch } from "../constants/api";
 import { getSession } from "../session";
 import { openAppSettings } from "../lib/openLink";
+import { goBackOr, openScreen, useHardwareBackTo } from "../lib/navigation";
 
 // Same conditional-require pattern as _layout.tsx: expo-notifications is
 // unsupported in Expo Go (SDK 53+) and must never be statically imported.
@@ -35,11 +37,17 @@ interface Preferences {
 const DEFAULT_PREFERENCES: Preferences = { newOrders: true, profileUpdates: true };
 
 export default function NotificationPreferencesScreen() {
-  const router = useRouter();
+  // Opened from Profile: back pops there, or goes to Profile when there is
+  // no history (a deep link), instead of leaving the app or doing nothing.
+  useHardwareBackTo("/(tabs)/profile");
   const [token, setToken] = useState("");
   const [prefs, setPrefs] = useState<Preferences>(DEFAULT_PREFERENCES);
   const [loading, setLoading] = useState(true);
   const [permissionGranted, setPermissionGranted] = useState(false);
+  // The real preferences could not be read: the switches would show the
+  // defaults, and a tap would POST defaults plus that change, overwriting
+  // what the server has. They stay disabled until a load succeeds.
+  const [loadError, setLoadError] = useState(false);
 
   const load = useCallback(async () => {
     const session = await getSession();
@@ -70,9 +78,12 @@ export default function NotificationPreferencesScreen() {
         savedPrefsRef.current = loaded;
         desiredPrefsRef.current = loaded;
         setPrefs(loaded);
+        setLoadError(false);
+      } else {
+        setLoadError(true);
       }
     } catch {
-      // keep defaults — mobile still lets the rider set preferences locally
+      setLoadError(true);
     } finally {
       setLoading(false);
     }
@@ -129,14 +140,24 @@ export default function NotificationPreferencesScreen() {
 
   const toggle = useCallback(
     (key: keyof Preferences) => {
-      if (!token) return;
+      if (!token || loadError) return;
       const next = { ...desiredPrefsRef.current, [key]: !desiredPrefsRef.current[key] };
       desiredPrefsRef.current = next;
       setPrefs(next);
       flushPrefs(token);
     },
-    [token, flushPrefs]
+    [token, loadError, flushPrefs]
   );
+
+  const [retrying, setRetrying] = useState(false);
+  const retryLoad = useCallback(async () => {
+    setRetrying(true);
+    try {
+      await load();
+    } finally {
+      setRetrying(false);
+    }
+  }, [load]);
 
   // Synchronous guard against a fast double-tap on "Enable" firing two
   // overlapping requestPermissionsAsync() calls — expo-notifications, like
@@ -196,13 +217,7 @@ export default function NotificationPreferencesScreen() {
 
   return (
     <SafeAreaView style={styles.safe}>
-      <View style={styles.header}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
-          <MaterialCommunityIcons name="arrow-left" size={22} color={Colors.text} />
-        </TouchableOpacity>
-        <Text style={styles.title}>Notification Preferences</Text>
-        <View style={{ width: 40 }} />
-      </View>
+      <ScreenHeader title="Notification Preferences" onBack={() => goBackOr("/(tabs)/profile")} />
 
       {loading ? (
         <View style={styles.center}>
@@ -235,13 +250,30 @@ export default function NotificationPreferencesScreen() {
             </View>
           </View>
 
-          <View style={styles.card}>
+          {loadError && (
+            <View style={styles.errorCard} accessibilityRole="alert">
+              <MaterialCommunityIcons name="wifi-alert" size={20} color={Colors.warningText} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.errorTitle}>Couldn&apos;t load your preferences</Text>
+                <Text style={styles.errorText}>Check your connection and try again.</Text>
+              </View>
+              <TouchableOpacity style={styles.retryBtn} onPress={retryLoad} disabled={retrying} activeOpacity={0.85}>
+                {retrying ? (
+                  <ActivityIndicator color={Colors.accent} size="small" />
+                ) : (
+                  <Text style={styles.retryBtnText}>Try Again</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          )}
+
+          <View style={[styles.card, loadError && styles.cardDisabled]}>
             <PrefRow
               icon="truck-fast-outline"
               title="New order requests"
               subtitle="Nearby delivery offers while you're online"
               value={prefs.newOrders}
-              disabled={!permissionGranted}
+              disabled={!permissionGranted || loadError}
               onToggle={() => toggle("newOrders")}
             />
             <View style={styles.divider} />
@@ -250,10 +282,28 @@ export default function NotificationPreferencesScreen() {
               title="Profile & document updates"
               subtitle="Approval status of profile or document changes"
               value={prefs.profileUpdates}
-              disabled={!permissionGranted}
+              disabled={!permissionGranted || loadError}
               onToggle={() => toggle("profileUpdates")}
             />
           </View>
+
+          {/* The phone settings the ringing request alert depends on (full
+              screen, battery, pop-up), which this app cannot change itself. */}
+          {Platform.OS === "android" && (
+            <TouchableOpacity
+              style={[styles.card, styles.prefRow]}
+              onPress={() => openScreen("/alert-setup")}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+            >
+              <MaterialCommunityIcons name="cellphone-cog" size={20} color={Colors.accent} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.prefTitle}>Order alert setup</Text>
+                <Text style={styles.prefSubtitle}>Phone settings that let requests ring on the lock screen</Text>
+              </View>
+              <MaterialCommunityIcons name="chevron-right" size={22} color={Colors.textMuted} />
+            </TouchableOpacity>
+          )}
         </View>
       )}
     </SafeAreaView>
@@ -286,7 +336,7 @@ function PrefRow({
         value={value}
         onValueChange={onToggle}
         disabled={disabled}
-        trackColor={{ false: Colors.borderLight, true: Colors.accentLight }}
+        trackColor={{ false: Colors.borderLight, true: Colors.accentBorder }}
         thumbColor={value ? Colors.accent : Platform.OS === "android" ? Colors.surface : undefined}
       />
     </View>
@@ -295,18 +345,6 @@ function PrefRow({
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: Colors.bg },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.md,
-    backgroundColor: Colors.card,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.border,
-  },
-  backBtn: { width: 40, height: 40, borderRadius: BorderRadius.md, alignItems: "center", justifyContent: "center" },
-  title: { fontSize: 18, fontWeight: "700", color: Colors.text },
 
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
 
@@ -336,6 +374,30 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Colors.border,
   },
+  cardDisabled: { opacity: 0.5 },
+  errorCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: Spacing.sm,
+    backgroundColor: Colors.warningLight,
+    borderRadius: BorderRadius.md,
+    borderWidth: 1,
+    borderColor: Colors.warningBorder,
+    padding: Spacing.md,
+  },
+  errorTitle: { fontSize: 14, fontWeight: "700", color: Colors.text },
+  errorText: { fontSize: 12, color: Colors.textSecondary, marginTop: 2 },
+  retryBtn: {
+    minHeight: 40,
+    paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.sm,
+    borderWidth: 1.5,
+    borderColor: Colors.accent,
+    backgroundColor: Colors.card,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  retryBtnText: { color: Colors.accentInk, fontSize: 13, fontWeight: "700" },
   divider: { height: 1, backgroundColor: Colors.border, marginLeft: Spacing.md + 20 + Spacing.sm },
   prefRow: {
     flexDirection: "row",

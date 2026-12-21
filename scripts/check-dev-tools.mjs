@@ -1,7 +1,8 @@
 /**
- * Plain-Node checks for the developer tools: which builds contain them, the
- * seven-tap unlock, the release-environment flag of the build script, and the
- * demo order (lib/demoDelivery.ts) that the real screens run against.
+ * Plain-Node checks for the developer tools: every build carries them but
+ * each phone starts locked, the seven-tap unlock, the password and its
+ * wrong-try lockout, the release-environment flag of the build script, and
+ * the demo order (lib/demoDelivery.ts) that the real screens run against.
  *
  *   node scripts/check-dev-tools.mjs
  *
@@ -14,12 +15,21 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import {
+  DEV_TOOLS_ENABLED_KEY,
+  DEV_TOOLS_IN_BUILD,
   DEV_TOOLS_TAPS_TO_UNLOCK,
   DEV_TOOLS_TAP_WINDOW_MS,
-  devToolsAvailable,
+  MAX_WRONG_TRIES,
+  PASSWORD_LOCK_KEY,
+  PASSWORD_LOCK_MS,
+  createDevToolsFlag,
+  createPasswordGuard,
+  lockRemainingMs,
   registerUnlockTap,
+  restoreLock,
   isDevToolsPassword,
   sha256Hex,
+  tryPassword,
 } from "../lib/devToolsRules.ts";
 import {
   DEMO_DELIVERY_OTP,
@@ -43,13 +53,76 @@ const { resolveReleaseEnvironment, positionalArgs } = require("./release-env.js"
 
 // ─── Which builds have the tools, and how they are switched on ───────────────
 
-test("developer tools exist only in dev clients and preview builds", () => {
-  assert.equal(devToolsAvailable("production", false), false, "production release");
-  assert.equal(devToolsAvailable("development", false), false, "a release built from a .env that says development");
-  assert.equal(devToolsAvailable("", false), false);
-  assert.equal(devToolsAvailable(undefined, false), false);
-  assert.equal(devToolsAvailable("preview", false), true, "preview release");
-  assert.equal(devToolsAvailable("production", true), true, "dev client");
+/** An in-memory AsyncStorage stand-in. With `slow` set, getItem waits for finishRead() (a slow read). */
+function fakeStorage(initial = {}) {
+  const data = new Map(Object.entries(initial));
+  let release = null;
+  const storage = {
+    data,
+    slow: false,
+    async getItem(key) {
+      if (storage.slow) await new Promise((resolve) => (release = resolve));
+      return data.has(key) ? data.get(key) : null;
+    },
+    async setItem(key, value) {
+      data.set(key, value);
+    },
+    finishRead() {
+      release?.();
+    },
+  };
+  return storage;
+}
+
+test("every build carries the tools, but each phone starts locked", async () => {
+  assert.equal(DEV_TOOLS_IN_BUILD, true, "production builds include them (user decision, 2026-12)");
+  const flag = createDevToolsFlag(fakeStorage());
+  assert.equal(flag.unlockedNow(), false, "nothing read yet");
+  assert.equal(await flag.isEnabled(), false);
+  assert.equal(flag.unlockedNow(), false);
+});
+
+test("an 'on' flag left by an old preview build does not unlock a phone", async () => {
+  assert.notEqual(DEV_TOOLS_ENABLED_KEY, "dev_tools_enabled_v1");
+  const flag = createDevToolsFlag(fakeStorage({ dev_tools_enabled_v1: "1" }));
+  assert.equal(await flag.isEnabled(), false);
+  const unlocked = createDevToolsFlag(fakeStorage({ [DEV_TOOLS_ENABLED_KEY]: "1" }));
+  assert.equal(await unlocked.isEnabled(), true);
+  assert.equal(unlocked.unlockedNow(), true, "the synchronous answer follows the first read");
+});
+
+test("unlocking or locking while the flag is being read wins over the stored value", async () => {
+  const storage = fakeStorage({ [DEV_TOOLS_ENABLED_KEY]: "1" });
+  storage.slow = true;
+  const flag = createDevToolsFlag(storage);
+  const first = flag.isEnabled();
+  const second = flag.isEnabled();
+  await flag.set(false);
+  storage.finishRead();
+  assert.equal(await first, false);
+  assert.equal(await second, false, "one shared read");
+  assert.equal(storage.data.get(DEV_TOOLS_ENABLED_KEY), "0", "saved");
+});
+
+test("listeners hear lock and unlock, and one failing listener does not stop the others", async () => {
+  const flag = createDevToolsFlag(fakeStorage());
+  const heard = [];
+  flag.onChange(() => {
+    throw new Error("broken screen");
+  });
+  const off = flag.onChange((v) => heard.push(v));
+  await flag.set(true);
+  await flag.set(false);
+  off();
+  await flag.set(true);
+  assert.deepEqual(heard, [true, false]);
+});
+
+test("with the tools taken out of the build, nothing unlocks them", async () => {
+  const flag = createDevToolsFlag(fakeStorage({ [DEV_TOOLS_ENABLED_KEY]: "1" }), false);
+  await flag.set(true);
+  assert.equal(await flag.isEnabled(), false);
+  assert.equal(flag.unlockedNow(), false);
 });
 
 test("the tools unlock on the seventh quick tap, not before", () => {
@@ -84,6 +157,69 @@ test("the password check hashes correctly and refuses wrong or empty input", () 
   assert.equal(isDevToolsPassword(""), false);
   assert.equal(isDevToolsPassword("password"), false);
   assert.equal(isDevToolsPassword("1234"), false);
+});
+
+// ─── Wrong passwords ─────────────────────────────────────────────────────────
+// The real password is never used here: `correct` is passed in, or a stand-in
+// check is injected.
+
+test("the fifth wrong password in a row locks the prompt for a minute", () => {
+  let state = { wrongTries: 0, lockedUntil: 0 };
+  const now = 1_000_000;
+  for (let i = 1; i < MAX_WRONG_TRIES; i++) {
+    const r = tryPassword(state, false, now + i);
+    assert.equal(r.result, "wrong", `try ${i}`);
+    state = r.next;
+  }
+  const locked = tryPassword(state, false, now + 10);
+  assert.equal(locked.result, "locked");
+  assert.equal(lockRemainingMs(locked.next, now + 10), PASSWORD_LOCK_MS);
+  assert.equal(PASSWORD_LOCK_MS, 60_000);
+});
+
+test("while locked even the right password is refused; after the minute it works", () => {
+  const state = { wrongTries: 0, lockedUntil: 2_000_000 };
+  assert.equal(tryPassword(state, true, 1_999_999).result, "locked");
+  const after = tryPassword(state, true, 2_000_000);
+  assert.equal(after.result, "ok");
+  assert.deepEqual(after.next, { wrongTries: 0, lockedUntil: 0 }, "the count starts over");
+});
+
+test("a saved lock is restored, never longer than a minute from now, and never resets the count", () => {
+  const now = 5_000_000;
+  const far = restoreLock({ wrongTries: 0, lockedUntil: 0 }, JSON.stringify({ wrongTries: 2, lockedUntil: now + 10 * 86_400_000 }), now);
+  assert.equal(far.lockedUntil, now + PASSWORD_LOCK_MS, "a phone clock set back cannot lock it for days");
+  assert.equal(far.wrongTries, 2);
+  const many = restoreLock({ wrongTries: 0, lockedUntil: 0 }, JSON.stringify({ wrongTries: 99 }), now);
+  assert.equal(many.wrongTries, MAX_WRONG_TRIES - 1, "a saved count alone never locks");
+  const slow = restoreLock({ wrongTries: 3, lockedUntil: 0 }, JSON.stringify({ wrongTries: 1, lockedUntil: 0 }), now);
+  assert.equal(slow.wrongTries, 3, "a slow read landing after wrong tries keeps the higher count");
+  assert.deepEqual(restoreLock({ wrongTries: 1, lockedUntil: 0 }, "{not json", now), { wrongTries: 1, lockedUntil: 0 });
+  assert.deepEqual(restoreLock({ wrongTries: 1, lockedUntil: 0 }, null, now), { wrongTries: 1, lockedUntil: 0 });
+});
+
+test("closing and reopening the app keeps the lock and the wrong tries", async () => {
+  const storage = fakeStorage();
+  const check = (input) => input === "stand-in";
+  const now = 9_000_000;
+  const before = createPasswordGuard(storage, check);
+  await before.load(now);
+  assert.equal(before.attempt("nope", now), "wrong");
+  assert.equal(before.attempt("nope", now + 1), "wrong");
+  assert.ok(storage.data.has(PASSWORD_LOCK_KEY), "saved after a wrong try");
+
+  // "Restart": a new guard on the same storage.
+  const after = createPasswordGuard(storage, check);
+  await after.load(now + 2);
+  for (let i = 3; i < MAX_WRONG_TRIES; i++) assert.equal(after.attempt("nope", now + 2), "wrong", `try ${i}`);
+  assert.equal(after.attempt("nope", now + 3), "locked", "the count carried over");
+
+  const restarted = createPasswordGuard(storage, check);
+  await restarted.load(now + 4);
+  assert.ok(restarted.remainingMs(now + 4) > 0, "the lock carried over");
+  assert.equal(restarted.attempt("stand-in", now + 4), "locked");
+  assert.equal(restarted.attempt("stand-in", now + 3 + PASSWORD_LOCK_MS), "ok");
+  assert.deepEqual(JSON.parse(storage.data.get(PASSWORD_LOCK_KEY)), { wrongTries: 0, lockedUntil: 0 }, "cleared on success");
 });
 
 test("a release build is production unless --env=preview is passed", () => {

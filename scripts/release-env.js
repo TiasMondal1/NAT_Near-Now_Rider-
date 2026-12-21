@@ -4,8 +4,8 @@
  *
  * A release build is a production build unless asked otherwise. The local
  * .env may say EXPO_PUBLIC_ENV=preview or development (right for
- * `expo start`); baking that into a release would ship the developer tools
- * to real riders. `--env=preview` builds a tester release that has them.
+ * `expo start`); baking that into a release would file real riders' crash
+ * reports under the wrong environment. `--env=preview` builds a tester release.
  */
 const RELEASE_ENVIRONMENTS = ["production", "preview"];
 

@@ -1,0 +1,6 @@
+{
+  "name": "near-now-device-lock",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The delivery-request card over the lock screen, and the full-screen alert permission check (Android). Used by lib/offerRingAlert.ts and lib/alertSetup.ts."
+}

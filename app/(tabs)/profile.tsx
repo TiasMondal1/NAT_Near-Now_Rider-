@@ -8,22 +8,38 @@ import {
   ScrollView,
   ActivityIndicator,
   Alert,
-  Animated,
   Image,
   KeyboardAvoidingView,
   Platform,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter, useFocusEffect } from "expo-router";
+import { useFocusEffect } from "expo-router";
+import { useIsFocused } from "@react-navigation/native";
 import * as ImagePicker from "expo-image-picker";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../../constants/theme";
-import { apiFetch } from "../../constants/api";
+import { FadeInView } from "../../components/ui";
+import { ScreenHeader } from "../../components/ScreenHeader";
+import { WeatherBar } from "../../components/weather/WeatherBanner";
+import { apiFetch, POLL_REQUEST } from "../../constants/api";
+import { useOnForeground, useSmartPoll } from "../../lib/useSmartPoll";
 import { getSession } from "../../session";
 import { uploadRiderImage } from "../../lib/storage";
-import { logout } from "../../lib/logout";
+import { logoutGoingOffline } from "../../lib/logout";
 import { useDevToolsEnabled } from "../../lib/devTools";
 import BuildVersionLabel from "../../components/BuildVersionLabel";
+import ProblemReportSheet from "../../components/ProblemReportSheet";
+import { openScreen, openTab, useHardwareBack } from "../../lib/navigation";
+import {
+  editFormSeed,
+  formIsDirty as identityFormIsDirty,
+  isNoChangesAnswer,
+  patchMatchesPending,
+  pendingIdentityChanges,
+  reseedValue,
+  samePendingIdentity,
+  type IdentityValues,
+} from "../../lib/profileEdit";
 
 type Profile = {
   user_id: string;
@@ -53,11 +69,17 @@ const CHANGE_FIELD_LABELS: Record<string, string> = {
 };
 
 export default function ProfileScreen() {
-  const router = useRouter();
   const [profile, setProfile] = useState<Profile | null>(null);
+  // Read by fetchProfile (a stable callback) to tell typed fields from untouched ones.
+  const profileRef = useRef<Profile | null>(null);
+  profileRef.current = profile;
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [editing, setEditing] = useState(false);
+  // Mirrors `editing` for fetchProfile / refreshOnReturn (stable callbacks):
+  // a re-read must not overwrite what the rider is typing.
+  const editingRef = useRef(false);
+  editingRef.current = editing;
   const [saving, setSaving] = useState(false);
   // Synchronous double-tap guard — `saving` state alone doesn't take effect
   // until the next render commits, same class of fix as billing-info.tsx's
@@ -66,9 +88,10 @@ export default function ProfileScreen() {
   const savingRef = useRef(false);
   const [uploadingImage, setUploadingImage] = useState(false);
   const [token, setToken] = useState("");
-  // Developer tools entry (lib/devTools.ts). Always false in a production
-  // build; elsewhere true once the build number below has been tapped 7 times.
+  // Developer tools entry (lib/devTools.ts): every build has it, shown only
+  // once the build number below was tapped 7 times and the password entered.
   const devToolsOn = useDevToolsEnabled();
+  const [reporting, setReporting] = useState(false);
 
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -88,17 +111,14 @@ export default function ProfileScreen() {
   const pendingChangeRequestRef = useRef<typeof pendingChangeRequest>(null);
   const pollSeqRef = useRef(0);
 
-  const fadeAnim = useRef(new Animated.Value(0)).current;
-  const slideAnim = useRef(new Animated.Value(20)).current;
-
-  useEffect(() => {
-    Animated.parallel([
-      Animated.timing(fadeAnim, { toValue: 1, duration: 400, useNativeDriver: true }),
-      Animated.timing(slideAnim, { toValue: 0, duration: 400, useNativeDriver: true }),
-    ]).start();
-  }, [fadeAnim, slideAnim]);
-
-  const fetchProfile = useCallback(async (t: string) => {
+  // When the profile was last asked for: the focus / foreground refresh skips
+  // a fetch that has only just gone out (mount sets the token, which re-runs
+  // the focus effect).
+  const lastProfileFetchRef = useRef(0);
+  // Returns the fresh profile (null on failure) so the decision path in
+  // loadPendingChangeRequest can move untouched form fields to it.
+  const fetchProfile = useCallback(async (t: string): Promise<Profile | null> => {
+    lastProfileFetchRef.current = Date.now();
     try {
       const profileRes = await apiFetch<{ success: boolean; profile: Profile }>(
         "/delivery-partner/profile",
@@ -106,17 +126,37 @@ export default function ProfileScreen() {
         t
       );
       if (profileRes.success) {
-        setProfile(profileRes.profile);
-        setName(profileRes.profile.name);
-        setEmail(profileRes.profile.email || "");
-        setAddress(profileRes.profile.address || "");
+        const next = profileRes.profile;
+        // While editing the form belongs to the rider: it was seeded from the
+        // pending values (handleEdit) and only reseedForm moves untouched
+        // fields, so a re-read never overwrites typing.
+        if (!editingRef.current) {
+          setName(next.name);
+          setEmail(next.email || "");
+          setAddress(next.address || "");
+        }
+        setProfile(next);
         setLoadError(false);
-        return;
+        return next;
       }
       setLoadError(true);
     } catch {
       setLoadError(true);
     }
+    return null;
+  }, []);
+
+  // What the form was opened with (or last reseeded to): tells typed fields
+  // from untouched ones for the discard prompt.
+  const editSeedRef = useRef<IdentityValues | null>(null);
+  // The pending request changed while editing (decided, or it loaded after
+  // Edit). Untouched fields follow it, so Save neither re-sends a rejected
+  // value nor withdraws a pending one; typed fields stay.
+  const reseedForm = useCallback((from: IdentityValues, to: IdentityValues) => {
+    setName((cur) => reseedValue(cur, from.name, to.name));
+    setEmail((cur) => reseedValue(cur, from.email, to.email));
+    setAddress((cur) => reseedValue(cur, from.address, to.address));
+    editSeedRef.current = to;
   }, []);
 
   const loadPendingChangeRequest = useCallback(async (t: string) => {
@@ -127,7 +167,7 @@ export default function ProfileScreen() {
     try {
       const res = await apiFetch<{ success: boolean; request: typeof pendingChangeRequest }>(
         "/delivery-partner/profile-change-request",
-        {},
+        { ...POLL_REQUEST },
         t
       );
       if (seq !== pollSeqRef.current) return;
@@ -146,7 +186,13 @@ export default function ProfileScreen() {
       // re-fetch the profile so an approved name/email/address shows up
       // without needing to leave and re-enter this screen.
       if (prev && !nextRequest) {
-        fetchProfile(t).catch(() => {});
+        const before = profileRef.current;
+        const fresh = await fetchProfile(t);
+        if (fresh && editingRef.current) reseedForm(editFormSeed(before, prev), editFormSeed(fresh, null));
+      } else if (nextRequest && editingRef.current && !samePendingIdentity(prev, nextRequest)) {
+        // The approved row does not change while a request is pending.
+        const current = profileRef.current;
+        reseedForm(editFormSeed(current, prev), editFormSeed(current, nextRequest));
       }
     } catch {
       // Unlike the other risk-comparable screens (Delivery/Orders/Earnings,
@@ -158,19 +204,19 @@ export default function ProfileScreen() {
       // staleBanner pattern once real data is already on screen.
       setLoadError(true);
     }
-  }, [fetchProfile]);
+  }, [fetchProfile, reseedForm]);
 
   // While a change request is pending, poll for the admin's decision so the
   // banner clears (and the approved values refresh in) without needing to
   // leave and re-enter this screen.
-  useEffect(() => {
-    if (!pendingChangeRequest || !token) return;
-    const interval = setInterval(() => loadPendingChangeRequest(token), 20_000);
-    return () => clearInterval(interval);
-    // Keyed on the request id, not the object: each poll sets a fresh object,
-    // which tore the interval down and recreated it on every tick.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingChangeRequest?.id, token, loadPendingChangeRequest]);
+  // One request at a time, only while this tab is on screen and the app is in
+  // the foreground (useSmartPoll). Keyed on whether a request is pending, not
+  // on the object each poll replaces.
+  const isFocused = useIsFocused();
+  useSmartPoll(() => (token ? loadPendingChangeRequest(token) : undefined), {
+    intervalMs: 20_000,
+    enabled: !!pendingChangeRequest && !!token && isFocused,
+  });
 
   useEffect(() => {
     (async () => {
@@ -188,13 +234,20 @@ export default function ProfileScreen() {
     })();
   }, [fetchProfile, loadPendingChangeRequest]);
 
-  useFocusEffect(
-    useCallback(() => {
-      if (token) {
-        loadPendingChangeRequest(token);
-      }
-    }, [token, loadPendingChangeRequest])
-  );
+  // The tab stays mounted, so the profile (the Online/Offline pill included)
+  // is also re-read on return to this tab and to the app; it used to load
+  // only on mount and kept saying "Offline" after going online on Home.
+  // Not while editing: picking a photo (edit mode only) backgrounds the app,
+  // and a re-read on return could also replace the photo URL the upload just
+  // set locally. Save / Cancel leave edit mode, and the next return re-reads.
+  const refreshOnReturn = useCallback(() => {
+    if (!token) return;
+    loadPendingChangeRequest(token);
+    if (editingRef.current) return;
+    if (Date.now() - lastProfileFetchRef.current > 3_000) void fetchProfile(token);
+  }, [token, loadPendingChangeRequest, fetchProfile]);
+  useFocusEffect(refreshOnReturn);
+  useOnForeground(refreshOnReturn, isFocused);
 
   // Uploads directly to the delivery_partner_image bucket (anon-direct, same
   // pattern as the shopkeeper app's lib/storage.ts) instead of the old
@@ -242,7 +295,8 @@ export default function ProfileScreen() {
 
     setUploadingImage(true);
     try {
-      const uploadRes = await uploadRiderImage(result.assets[0].uri);
+      const picked = result.assets[0];
+      const uploadRes = await uploadRiderImage(picked.uri, { width: picked.width, height: picked.height });
       if (!uploadRes.ok) {
         Alert.alert("Error", uploadRes.error || "Failed to upload image. Please try again.");
         return;
@@ -304,10 +358,16 @@ export default function ProfileScreen() {
       // ownedFields reconciliation). Without this, a reverted field's stale
       // pending entry could sit forever with no way to cancel it (found
       // 2026-08-11).
-      const hasPendingIdentityFields =
-        !!pendingChangeRequest &&
-        Object.keys(pendingChangeRequest.changes).some((f) => (["name", "email", "address"] as const).includes(f as "name" | "email" | "address"));
+      // The form starts from the pending values (handleEdit), so an empty
+      // patch here means the rider set them back to the approved ones.
+      const pendingIdentity = pendingIdentityChanges(pendingChangeRequest);
+      const hasPendingIdentityFields = Object.keys(pendingIdentity).length > 0;
       if (Object.keys(patch).length === 0 && !hasPendingIdentityFields) {
+        setEditing(false);
+        return;
+      }
+      // Same as what is already waiting for review: nothing new to send.
+      if (patchMatchesPending(patch, pendingIdentity)) {
         setEditing(false);
         return;
       }
@@ -342,6 +402,19 @@ export default function ProfileScreen() {
         Alert.alert("Submitted for review", "Your requested changes have been sent to the admin team and will apply once approved.");
       }
     } catch (err: any) {
+      if (isNoChangesAnswer(err)) {
+        // The admin decided the request in the last few seconds: reload what
+        // was decided instead of showing an error.
+        const hadPending = Object.keys(pendingIdentityChanges(pendingChangeRequestRef.current)).length > 0;
+        setEditing(false);
+        editingRef.current = false;
+        if (token) {
+          void fetchProfile(token);
+          void loadPendingChangeRequest(token);
+        }
+        Alert.alert(hadPending ? "Already reviewed" : "Nothing to change", hadPending ? "Your earlier request was already reviewed." : "No changes to send.");
+        return;
+      }
       Alert.alert("Error", err?.message || "Failed to save profile.");
     } finally {
       // Was a bare statement after the try/catch (not a finally) — every early
@@ -353,13 +426,27 @@ export default function ProfileScreen() {
     }
   };
 
+  // Logout waits on the network (active-delivery check, going offline): the
+  // button shows a spinner and ignores taps meanwhile. It used to look like
+  // nothing happened for seconds, inviting a second tap.
+  const [loggingOut, setLoggingOut] = useState(false);
+  const loggingOutRef = useRef(false);
   const handleLogout = () => {
-    Alert.alert("Logout", "Are you sure you want to logout?", [
+    if (loggingOutRef.current) return;
+    Alert.alert(
+      "Logout",
+      profile?.is_online
+        ? "You're online. Logging out takes you offline, so you stop getting delivery requests."
+        : "Are you sure you want to logout?",
+      [
       { text: "Cancel", style: "cancel" },
       {
         text: "Logout",
         style: "destructive",
         onPress: async () => {
+          if (loggingOutRef.current) return;
+          loggingOutRef.current = true;
+          setLoggingOut(true);
           // Clear the push token before wiping the session (needs the auth
           // token to authenticate the call) — otherwise a shared device kept
           // this rider's expo_push_token registered indefinitely, so the
@@ -376,11 +463,58 @@ export default function ProfileScreen() {
           // on-device indefinitely, since the task's own getSession() guard
           // only silently no-ops per-firing once the token is gone rather
           // than actually stopping itself.
-          await logout({ markOffline: true });
+          // logoutGoingOffline (lib/logout.ts) also refuses mid-delivery and
+          // offers "Log out anyway" when going offline can't be confirmed.
+          try {
+            if ((await logoutGoingOffline()) === "logged_out") return;
+          } catch (err) {
+            console.warn("[profile] logout failed:", err);
+          }
+          loggingOutRef.current = false;
+          setLoggingOut(false);
         },
       },
+      ]
+    );
+  };
+
+  // Back while editing switched to Home and left the form open. Now the
+  // Android button (and the Cancel chip) close the editing: at once when
+  // nothing was typed, after asking when something was. Ignored while a save
+  // is running. Not editing: the tab default applies (back goes to Home).
+  const formIsDirty = identityFormIsDirty({ name, email, address }, editSeedRef.current);
+  // Start from the pending values so a Save keeps them (lib/profileEdit.ts).
+  const handleEdit = () => {
+    const seed = editFormSeed(profile, pendingChangeRequestRef.current);
+    editSeedRef.current = seed;
+    setName(seed.name);
+    setEmail(seed.email);
+    setAddress(seed.address);
+    setEditing(true);
+  };
+  const cancelEdit = () => {
+    // Revert abandoned edits — otherwise the next Edit shows them and Save
+    // would submit changes the rider thought they cancelled.
+    setName(profile?.name ?? "");
+    setEmail(profile?.email ?? "");
+    setAddress(profile?.address ?? "");
+    setEditing(false);
+  };
+  const requestCancelEdit = () => {
+    if (savingRef.current) return;
+    if (!formIsDirty) {
+      cancelEdit();
+      return;
+    }
+    Alert.alert("Discard changes?", "What you typed has not been sent.", [
+      { text: "Keep editing", style: "cancel" },
+      { text: "Discard", style: "destructive", onPress: cancelEdit },
     ]);
   };
+  useHardwareBack(() => {
+    requestCancelEdit();
+    return true;
+  }, editing || saving);
 
   if (loading) {
     return (
@@ -391,25 +525,36 @@ export default function ProfileScreen() {
   }
 
   if (loadError && !profile) {
+    // Same error state as Orders, Earnings and Notifications, under the
+    // tab's own weather bar and header.
     return (
-      <SafeAreaView style={styles.centered}>
-        <Text style={{ color: Colors.text, fontSize: 15, marginBottom: Spacing.md }}>
-          Couldn&apos;t load your profile.
-        </Text>
-        <TouchableOpacity
-          style={styles.editBtn}
-          onPress={async () => {
-            setLoading(true);
-            const session = await getSession();
-            if (session?.token) {
-              setToken(session.token);
-              await Promise.all([fetchProfile(session.token), loadPendingChangeRequest(session.token)]);
-            }
-            setLoading(false);
-          }}
-        >
-          <Text style={styles.editBtnText}>Retry</Text>
-        </TouchableOpacity>
+      <SafeAreaView style={styles.safe} edges={["left", "right"]}>
+        <WeatherBar active={isFocused} />
+        <View style={styles.responsiveWrap}>
+          <ScreenHeader title="Profile" />
+          <View style={styles.errorState}>
+            <View style={styles.errorIconWrap}>
+              <MaterialCommunityIcons name="wifi-alert" size={40} color={Colors.warningText} />
+            </View>
+            <Text style={styles.errorTitle}>Couldn&apos;t load your profile</Text>
+            <Text style={styles.errorSub}>Check your connection and try again.</Text>
+            <TouchableOpacity
+              style={styles.retryBtn}
+              accessibilityRole="button"
+              onPress={async () => {
+                setLoading(true);
+                const session = await getSession();
+                if (session?.token) {
+                  setToken(session.token);
+                  await Promise.all([fetchProfile(session.token), loadPendingChangeRequest(session.token)]);
+                }
+                setLoading(false);
+              }}
+            >
+              <Text style={styles.retryBtnText}>Try Again</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
       </SafeAreaView>
     );
   }
@@ -417,23 +562,29 @@ export default function ProfileScreen() {
   const initial = profile?.name?.charAt(0)?.toUpperCase() || "?";
 
   return (
-    <SafeAreaView style={styles.safe} edges={["top", "left", "right"]}>
+    // No top edge: the weather bar draws under the status bar.
+    <SafeAreaView style={styles.safe} edges={["left", "right"]}>
+      <WeatherBar active={isFocused} />
       <KeyboardAvoidingView
         style={styles.flex}
-        // Android already resizes via AndroidManifest's
-        // windowSoftInputMode="adjustResize" — stacking "height" behavior on
-        // top of that double-shrinks the content on Android.
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        // Padding on Android too: with edge-to-edge (SDK 54) the window is no
+        // longer resized for the keyboard, so the multiline Address (last
+        // field) stayed under the keys. The padding is the keyboard's measured
+        // overlap, so it is 0 on a phone that still resizes.
+        behavior="padding"
         keyboardVerticalOffset={Platform.OS === "ios" ? 8 : 0}
       >
       <View style={styles.responsiveWrap}>
-      <Animated.View style={[styles.topBar, { opacity: fadeAnim }]}>
-        <Text style={styles.header}>Profile</Text>
-        {!editing ? (
+      <ScreenHeader
+        title="Profile"
+        right={!editing ? (
           <TouchableOpacity
             style={styles.editChip}
-            onPress={() => setEditing(true)}
+            onPress={handleEdit}
             activeOpacity={0.8}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel="Edit profile"
           >
             <MaterialCommunityIcons name="pencil" size={14} color={Colors.accent} />
             <Text style={styles.editChipText}>Edit</Text>
@@ -441,20 +592,16 @@ export default function ProfileScreen() {
         ) : (
           <TouchableOpacity
             style={styles.cancelChip}
-            onPress={() => {
-              // Revert abandoned edits — otherwise the next Edit shows them
-              // and Save would submit changes the rider thought they cancelled.
-              setName(profile?.name ?? "");
-              setEmail(profile?.email ?? "");
-              setAddress(profile?.address ?? "");
-              setEditing(false);
-            }}
+            onPress={requestCancelEdit}
+            disabled={saving}
             activeOpacity={0.8}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
           >
             <Text style={styles.cancelChipText}>Cancel</Text>
           </TouchableOpacity>
         )}
-      </Animated.View>
+      />
 
       <ScrollView
         contentContainerStyle={styles.scroll}
@@ -465,11 +612,11 @@ export default function ProfileScreen() {
       >
         {loadError && profile && (
           <View style={styles.staleBanner}>
-            <MaterialCommunityIcons name="wifi-alert" size={14} color={Colors.warning} />
+            <MaterialCommunityIcons name="wifi-alert" size={14} color={Colors.warningText} />
             <Text style={styles.staleBannerText}>Connection issue — this screen may be showing outdated info</Text>
           </View>
         )}
-        <Animated.View style={{ opacity: fadeAnim, transform: [{ translateY: slideAnim }] }}>
+        <FadeInView>
           <View style={styles.avatarSection}>
             <TouchableOpacity
               style={styles.avatarOuter}
@@ -489,9 +636,9 @@ export default function ProfileScreen() {
               {editing && (
                 <View style={styles.avatarEditOverlay}>
                   {uploadingImage ? (
-                    <ActivityIndicator size="small" color="#fff" />
+                    <ActivityIndicator size="small" color={Colors.accentText} />
                   ) : (
-                    <MaterialCommunityIcons name="camera" size={22} color="#fff" />
+                    <MaterialCommunityIcons name="camera" size={22} color={Colors.accentText} />
                   )}
                 </View>
               )}
@@ -517,7 +664,7 @@ export default function ProfileScreen() {
                 <Text
                   style={[
                     styles.statusPillText,
-                    { color: profile?.is_online ? Colors.success : Colors.danger },
+                    { color: profile?.is_online ? Colors.successText : Colors.dangerText },
                   ]}
                 >
                   {profile?.is_online ? "Online" : "Offline"}
@@ -528,7 +675,7 @@ export default function ProfileScreen() {
 
           {pendingChangeRequest && (
             <View style={styles.pendingBanner}>
-              <MaterialCommunityIcons name="clock-outline" size={18} color={Colors.warning} />
+              <MaterialCommunityIcons name="clock-outline" size={18} color={Colors.warningText} />
               <View style={{ flex: 1, marginLeft: Spacing.sm }}>
                 <Text style={styles.pendingBannerTitle}>Changes pending admin review</Text>
                 {Object.entries(pendingChangeRequest.changes).map(([field, diff]) => (
@@ -567,7 +714,7 @@ export default function ProfileScreen() {
               displayValue={profile?.vehicle_number || "Set in Documents → Vehicle Registration"}
               readOnly
               icon="card-text-outline"
-              onPress={profile?.vehicle_number ? undefined : () => router.push("/documents")}
+              onPress={profile?.vehicle_number ? undefined : () => openScreen("/documents")}
             />
             <View style={styles.fieldDivider} />
             <View style={styles.fieldRowView}>
@@ -605,7 +752,7 @@ export default function ProfileScreen() {
           )}
 
           <View style={styles.quickActions}>
-            <TouchableOpacity style={styles.quickActionBtn} onPress={() => router.push("/documents")} activeOpacity={0.75}>
+            <TouchableOpacity style={styles.quickActionBtn} onPress={() => openScreen("/documents")} activeOpacity={0.75}>
               <View style={styles.quickActionIconWrap}>
                 <MaterialCommunityIcons name="file-document-edit-outline" size={20} color={Colors.accent} />
               </View>
@@ -616,7 +763,7 @@ export default function ProfileScreen() {
               <MaterialCommunityIcons name="chevron-right" size={18} color={Colors.textMuted} />
             </TouchableOpacity>
             <View style={styles.fieldDivider} />
-            <TouchableOpacity style={styles.quickActionBtn} onPress={() => router.push("/(tabs)/earnings")} activeOpacity={0.75}>
+            <TouchableOpacity style={styles.quickActionBtn} onPress={() => openTab("/(tabs)/earnings")} activeOpacity={0.75}>
               <View style={styles.quickActionIconWrap}>
                 <MaterialCommunityIcons name="chart-line" size={20} color={Colors.accent} />
               </View>
@@ -624,7 +771,7 @@ export default function ProfileScreen() {
               <MaterialCommunityIcons name="chevron-right" size={18} color={Colors.textMuted} />
             </TouchableOpacity>
             <View style={styles.fieldDivider} />
-            <TouchableOpacity style={styles.quickActionBtn} onPress={() => router.push("/(tabs)/orders")} activeOpacity={0.75}>
+            <TouchableOpacity style={styles.quickActionBtn} onPress={() => openTab("/(tabs)/orders")} activeOpacity={0.75}>
               <View style={styles.quickActionIconWrap}>
                 <MaterialCommunityIcons name="clipboard-list" size={20} color={Colors.accent} />
               </View>
@@ -632,39 +779,69 @@ export default function ProfileScreen() {
               <MaterialCommunityIcons name="chevron-right" size={18} color={Colors.textMuted} />
             </TouchableOpacity>
             <View style={styles.fieldDivider} />
-            <TouchableOpacity style={styles.quickActionBtn} onPress={() => router.push("/notification-preferences")} activeOpacity={0.75}>
+            <TouchableOpacity style={styles.quickActionBtn} onPress={() => openScreen("/notification-preferences")} activeOpacity={0.75}>
               <View style={styles.quickActionIconWrap}>
                 <MaterialCommunityIcons name="bell-outline" size={20} color={Colors.accent} />
               </View>
               <Text style={styles.quickActionText}>Notification Preferences</Text>
               <MaterialCommunityIcons name="chevron-right" size={18} color={Colors.textMuted} />
             </TouchableOpacity>
+            <View style={styles.fieldDivider} />
+            {/* Sends the app's recent activity to the team (lib/problemReport.ts),
+                only when the rider taps Send in the sheet. */}
+            <TouchableOpacity style={styles.quickActionBtn} onPress={() => setReporting(true)} activeOpacity={0.75}>
+              <View style={styles.quickActionIconWrap}>
+                <MaterialCommunityIcons name="bug-outline" size={20} color={Colors.accent} />
+              </View>
+              <View style={styles.quickActionCopy}>
+                <Text style={styles.quickActionText}>Report a problem</Text>
+                <Text style={styles.quickActionSubtext}>Send the app&apos;s recent activity to Near &amp; Now</Text>
+              </View>
+              <MaterialCommunityIcons name="chevron-right" size={18} color={Colors.textMuted} />
+            </TouchableOpacity>
           </View>
 
-          <TouchableOpacity style={styles.logoutButton} onPress={handleLogout} activeOpacity={0.85}>
-            <MaterialCommunityIcons name="logout" size={18} color={Colors.danger} />
-            <Text style={styles.logoutText}>Logout</Text>
+          <TouchableOpacity
+            style={[styles.logoutButton, loggingOut && { opacity: 0.7 }]}
+            onPress={handleLogout}
+            disabled={loggingOut}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityState={{ busy: loggingOut, disabled: loggingOut }}
+          >
+            {loggingOut ? (
+              <>
+                <ActivityIndicator size="small" color={Colors.danger} />
+                <Text style={styles.logoutText}>Logging out…</Text>
+              </>
+            ) : (
+              <>
+                <MaterialCommunityIcons name="logout" size={18} color={Colors.danger} />
+                <Text style={styles.logoutText}>Logout</Text>
+              </>
+            )}
           </TouchableOpacity>
 
           {devToolsOn && (
-            <TouchableOpacity style={styles.devToolsRow} onPress={() => router.push("/dev-tools")} activeOpacity={0.75}>
+            <TouchableOpacity style={styles.devToolsRow} onPress={() => openScreen("/dev-tools")} activeOpacity={0.75}>
               <View style={styles.quickActionIconWrap}>
                 <MaterialCommunityIcons name="wrench-outline" size={20} color={Colors.accent} />
               </View>
               <View style={styles.quickActionCopy}>
                 <Text style={styles.quickActionText}>Developer tools</Text>
-                <Text style={styles.quickActionSubtext}>Functional checks, demo order, test notification</Text>
+                <Text style={styles.quickActionSubtext}>App health, activity log, demo order, checks</Text>
               </View>
               <MaterialCommunityIcons name="chevron-right" size={18} color={Colors.textMuted} />
             </TouchableOpacity>
           )}
 
           {/* The real installed version and build number (was a hardcoded
-              "v1.0.0"). Seven taps show the developer tools in dev and
-              preview builds; in production it is plain text. */}
+              "v1.0.0"). Seven taps and the password unlock the developer
+              tools on this phone, in every build. */}
           <BuildVersionLabel style={styles.version} />
-        </Animated.View>
+        </FadeInView>
       </ScrollView>
+      <ProblemReportSheet visible={reporting} onClose={() => setReporting(false)} />
       </View>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -712,7 +889,7 @@ function FieldRow({ label, editing, value, displayValue, onChangeText, readOnly,
         />
       ) : (
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={[readOnly ? styles.fieldValueMuted : styles.fieldValue, onPress && { color: Colors.accent }]}>
+          <Text style={[readOnly ? styles.fieldValueMuted : styles.fieldValue, onPress && { color: Colors.accentInk }]}>
             {displayValue}
           </Text>
           {onPress && <MaterialCommunityIcons name="chevron-right" size={16} color={Colors.accent} />}
@@ -735,9 +912,28 @@ const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: Colors.bg },
   flex: { flex: 1 },
   centered: { flex: 1, backgroundColor: Colors.bg, alignItems: "center", justifyContent: "center" },
-  header: { color: Colors.text, fontSize: 22, fontWeight: "800", letterSpacing: -0.3 },
-  editBtn: { flexDirection: "row", alignItems: "center", gap: 4, borderWidth: 1, borderColor: Colors.accentLight, borderRadius: BorderRadius.round, paddingHorizontal: Spacing.md, paddingVertical: 6, backgroundColor: Colors.accentLight },
-  editBtnText: { color: Colors.accent, fontSize: 13, fontWeight: "600" },
+  // The first-load error state (as in orders.tsx).
+  errorState: { flex: 1, alignItems: "center", justifyContent: "center", paddingBottom: 60 },
+  errorIconWrap: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
+    backgroundColor: Colors.warningLight,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: Spacing.md,
+  },
+  errorTitle: { color: Colors.text, fontSize: 17, fontWeight: "700", marginTop: Spacing.sm },
+  errorSub: { color: Colors.textMuted, fontSize: 14, marginTop: 6, textAlign: "center", paddingHorizontal: Spacing.xl },
+  retryBtn: {
+    marginTop: Spacing.md,
+    backgroundColor: Colors.accent,
+    borderRadius: BorderRadius.md,
+    paddingHorizontal: Spacing.lg,
+    minHeight: 44,
+    justifyContent: "center",
+  },
+  retryBtnText: { color: Colors.accentText, fontWeight: "700" },
   cancelText: { color: Colors.textSecondary, fontSize: 15, fontWeight: "600" },
   staleBanner: {
     flexDirection: "row",
@@ -749,19 +945,9 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     marginBottom: Spacing.md,
   },
-  staleBannerText: { color: Colors.warning, fontSize: 12, fontWeight: "600", flex: 1 },
+  staleBannerText: { color: Colors.warningText, fontSize: 12, fontWeight: "600", flex: 1 },
   scroll: { padding: Spacing.lg, paddingBottom: 140 },
 
-  topBar: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    paddingHorizontal: Spacing.lg,
-    paddingVertical: Spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.border,
-    backgroundColor: Colors.card,
-  },
   editChip: {
     flexDirection: "row",
     alignItems: "center",
@@ -771,15 +957,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 7,
     borderWidth: 1,
-    borderColor: Colors.accent + "30",
+    borderColor: Colors.accentBorder,
   },
-  editChipText: { color: Colors.accent, fontSize: 13, fontWeight: "700" },
+  editChipText: { color: Colors.accentInk, fontSize: 13, fontWeight: "700" },
   cancelChip: {
     paddingHorizontal: 14,
     paddingVertical: 7,
     borderRadius: BorderRadius.round,
     borderWidth: 1,
     borderColor: Colors.border,
+    backgroundColor: Colors.card,
   },
   cancelChipText: { color: Colors.textSecondary, fontSize: 13, fontWeight: "600" },
 
@@ -812,19 +999,19 @@ const styles = StyleSheet.create({
     shadowRadius: 10,
     elevation: 4,
   },
-  avatarText: { color: Colors.accent, fontSize: 34, fontWeight: "800" },
+  avatarText: { color: Colors.accentInk, fontSize: 34, fontWeight: "800" },
   avatarEditOverlay: {
     position: "absolute",
     top: 0, left: 0, right: 0, bottom: 0,
     borderRadius: 48,
-    backgroundColor: "rgba(0,0,0,0.45)",
+    backgroundColor: Colors.overlay,
     alignItems: "center",
     justifyContent: "center",
   },
   displayName: { color: Colors.text, fontSize: 22, fontWeight: "700", marginTop: Spacing.xs },
   badgeRow: { flexDirection: "row", alignItems: "center", gap: Spacing.sm, marginTop: 8, flexWrap: "wrap", justifyContent: "center" },
   roleBadge: { flexDirection: "row", alignItems: "center", borderWidth: 1, borderColor: Colors.accentLight, borderRadius: BorderRadius.round, paddingHorizontal: Spacing.md, paddingVertical: 4, backgroundColor: Colors.accentLight },
-  roleText: { color: Colors.accent, fontSize: 12, fontWeight: "600" },
+  roleText: { color: Colors.accentInk, fontSize: 12, fontWeight: "600" },
   statusPill: { flexDirection: "row", alignItems: "center", gap: 5, borderRadius: BorderRadius.round, paddingHorizontal: 10, paddingVertical: 4 },
   statusDot: { width: 6, height: 6, borderRadius: 3 },
   statusPillText: { fontSize: 11, fontWeight: "700" },
@@ -856,16 +1043,16 @@ const styles = StyleSheet.create({
   cardTitle: { color: Colors.text, fontSize: 14, fontWeight: "700" },
   cardBody: { padding: Spacing.lg },
 
-  pendingBanner: { flexDirection: "row", alignItems: "flex-start", backgroundColor: Colors.warningLight, borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: Colors.warning, padding: Spacing.md, marginBottom: Spacing.md },
-  pendingBannerTitle: { fontWeight: "700", fontSize: 13, color: Colors.text, marginBottom: 2 },
-  pendingBannerLine: { fontSize: 12, color: Colors.textSecondary },
+  pendingBanner: { flexDirection: "row", alignItems: "flex-start", backgroundColor: Colors.warningLight, borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: Colors.warningBorder, padding: Spacing.md, marginBottom: Spacing.md },
+  pendingBannerTitle: { fontWeight: "700", fontSize: 13, color: Colors.warningText, marginBottom: 2 },
+  pendingBannerLine: { fontSize: 12, color: Colors.warningText },
   fieldRowView: { paddingVertical: Spacing.sm },
   fieldLabelRow: { flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 4 },
   fieldLabel: { color: Colors.textMuted, fontSize: 12, fontWeight: "600", letterSpacing: 0.5, textTransform: "uppercase" },
   readOnlyBadge: { marginLeft: 4 },
   fieldValue: { color: Colors.text, fontSize: 16 },
   fieldValueMuted: { color: Colors.textSecondary, fontSize: 16 },
-  fieldInput: { backgroundColor: Colors.surface, borderRadius: BorderRadius.sm, paddingHorizontal: Spacing.md, height: 42, color: Colors.text, fontSize: 15, borderWidth: 1, borderColor: Colors.accent + "40" },
+  fieldInput: { backgroundColor: Colors.surface, borderRadius: BorderRadius.sm, paddingHorizontal: Spacing.md, height: 42, color: Colors.text, fontSize: 15, borderWidth: 1, borderColor: Colors.accentBorder },
   fieldDivider: { height: 1, backgroundColor: Colors.border },
 
   quickActions: {
@@ -899,11 +1086,11 @@ const styles = StyleSheet.create({
   quickActionText: { flex: 1, color: Colors.text, fontSize: 15, fontWeight: "600" },
   quickActionSubtext: { color: Colors.textMuted, fontSize: 12, marginTop: 2 },
 
-  saveButton: { backgroundColor: Colors.accent, borderRadius: BorderRadius.md, height: 52, alignItems: "center", justifyContent: "center", marginTop: Spacing.sm, marginBottom: Spacing.md, shadowColor: Colors.accent, shadowOffset: { width: 0, height: 3 }, shadowOpacity: 0.25, shadowRadius: 8, elevation: 4 },
+  saveButton: { backgroundColor: Colors.accent, borderRadius: BorderRadius.md, height: 52, alignItems: "center", justifyContent: "center", marginTop: Spacing.sm, marginBottom: Spacing.md, shadowColor: "#000", shadowOffset: { width: 0, height: 3 }, shadowOpacity: 0.15, shadowRadius: 8, elevation: 4 },
   saveInner: { flexDirection: "row", alignItems: "center", gap: 8 },
   saveText: { color: Colors.accentText, fontSize: 16, fontWeight: "700" },
-  logoutButton: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: Spacing.sm, paddingVertical: Spacing.md, borderWidth: 1.5, borderColor: Colors.dangerLight, borderRadius: BorderRadius.md, backgroundColor: Colors.dangerLight },
-  logoutText: { color: Colors.danger, fontSize: 15, fontWeight: "600" },
+  logoutButton: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: Spacing.sm, paddingVertical: Spacing.md, borderWidth: 1.5, borderColor: Colors.dangerBorder, borderRadius: BorderRadius.md, backgroundColor: Colors.dangerLight },
+  logoutText: { color: Colors.dangerText, fontSize: 15, fontWeight: "600" },
   devToolsRow: {
     flexDirection: "row",
     alignItems: "center",

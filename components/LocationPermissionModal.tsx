@@ -1,5 +1,5 @@
 import React from "react";
-import { Modal, View, Text, TouchableOpacity, StyleSheet } from "react-native";
+import { Modal, View, Text, TouchableOpacity, StyleSheet, ScrollView } from "react-native";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Colors, Spacing, BorderRadius } from "../constants/theme";
 
@@ -26,9 +26,14 @@ interface Props {
  */
 export default function LocationPermissionModal({ visible, onAllow, onDecline }: Props) {
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onDecline}>
+    // statusBarTranslucent: the dim overlay covers the status bar too.
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onDecline} statusBarTranslucent>
       <View style={st.overlay}>
+        {/* Scrollable and capped at 90% of the screen: on a 360x640 phone (or
+            with a larger system font) the card was taller than the screen and
+            the Play-required buttons could be cut off. Wording unchanged. */}
         <View style={st.card}>
+          <ScrollView contentContainerStyle={st.cardContent} bounces={false} showsVerticalScrollIndicator={false}>
           <View style={st.iconWrap}>
             <MaterialCommunityIcons name="map-marker-radius" size={40} color={Colors.accent} />
           </View>
@@ -65,6 +70,7 @@ export default function LocationPermissionModal({ visible, onAllow, onDecline }:
             <Text style={st.declineBtnText}>Not now</Text>
           </TouchableOpacity>
           <Text style={st.footnote}>You can change this at any time in your phone&apos;s Settings.</Text>
+          </ScrollView>
         </View>
       </View>
     </Modal>
@@ -74,23 +80,27 @@ export default function LocationPermissionModal({ visible, onAllow, onDecline }:
 const st = StyleSheet.create({
   overlay: {
     flex: 1,
-    backgroundColor: "rgba(0,0,0,0.5)",
+    backgroundColor: Colors.overlay,
     alignItems: "center",
     justifyContent: "center",
-    padding: Spacing.xl,
+    padding: Spacing.md,
   },
   card: {
     width: "100%",
     maxWidth: 360,
+    maxHeight: "90%",
     backgroundColor: Colors.card,
     borderRadius: BorderRadius.lg,
-    padding: Spacing.xl,
+    overflow: "hidden",
+  },
+  cardContent: {
+    padding: Spacing.lg,
     alignItems: "center",
   },
   iconWrap: {
-    width: 76,
-    height: 76,
-    borderRadius: 38,
+    width: 60,
+    height: 60,
+    borderRadius: 30,
     backgroundColor: Colors.accentLight,
     alignItems: "center",
     justifyContent: "center",

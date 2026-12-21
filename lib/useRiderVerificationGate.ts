@@ -1,25 +1,46 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState, type AppStateStatus } from "react-native";
-import { router } from "expo-router";
-import { useFocusEffect } from "@react-navigation/native";
+import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
 import { getSession, lastSessionReadFailed } from "../session";
 import {
-  checkRiderVerification,
+  checkRiderVerificationShared,
   isRiderVerified,
   type RiderVerificationProfile,
 } from "./riderVerification";
+import { useSmartPoll } from "./useSmartPoll";
 import type { VerificationDocument } from "./riderVerificationDocuments";
 import { peekRiderVerification, setRiderVerificationCache } from "./riderVerificationCache";
+import { resetTo } from "./navigation";
 
 type GateMode = "require-verified" | "require-pending";
 
 const POLL_INTERVAL_MS = 30_000;
 
+export type GateOptions = {
+  /**
+   * false: no 30 s poll and no foreground re-check, only the mount check (and
+   * re-focus). Default true. The poll and the redirects only run while the
+   * screen using the gate is the one on top (see below), so a covered gate
+   * (the tabs layout's, under the delivery screen) goes quiet on its own.
+   */
+  poll?: boolean;
+};
+
 /**
  * require-verified → blocks riders missing docs or admin approval from tabs / main app.
  * require-pending  → tracks status on pending-verification without auto-navigating.
  */
-export function useRiderVerificationGate(mode: GateMode) {
+export function useRiderVerificationGate(mode: GateMode, { poll = true }: GateOptions = {}) {
+  // Redirect and poll only from the screen on top. A redirect replaces
+  // whatever screen is on top, so a gate left underneath (the tabs layout's
+  // under Documents or a delivery) threw the rider off the screen they were
+  // on, discarding picked files and typed numbers; two gates could also
+  // redirect twice in a row. Coming back to the screen re-checks at once
+  // (the focus effect below).
+  const navigation = useNavigation();
+  const navigationRef = useRef(navigation);
+  navigationRef.current = navigation;
+  const isFocused = useIsFocused();
   const cached = peekRiderVerification();
   // Seed from cache when available so a screen the rider already visited
   // this session (via the verification nav bar) renders real content
@@ -42,7 +63,9 @@ export function useRiderVerificationGate(mode: GateMode) {
     verifiedRef.current = verified;
   }, [verified]);
 
-  const evaluate = useCallback(async () => {
+  // fresh: a check the rider asked for (or a realtime row change) must not
+  // join a poll's check or reuse a profile answer from before the change.
+  const evaluate = useCallback(async (opts?: { fresh?: boolean }) => {
     const session = await getSession();
     if (!session?.token) {
       // A transient SecureStore read failure returns null WITHOUT clearing
@@ -50,13 +73,19 @@ export function useRiderVerificationGate(mode: GateMode) {
       // out" — skip this cycle instead of bouncing to /phone, where
       // _layout.tsx would immediately see the valid session and bounce back.
       if (lastSessionReadFailed()) return null;
-      router.replace("/phone");
+      // Signed out: every screen goes, wherever this gate sits.
+      resetTo("/phone");
       return null;
     }
 
     let result;
     try {
-      result = await checkRiderVerification(session.token);
+      // Shared by every gate (and joined with Home's profile poll) when they
+      // ask at the same time; POLL_REQUEST timeouts.
+      result = await checkRiderVerificationShared(
+        session.token,
+        opts?.fresh ? { startedAfter: Date.now() } : undefined
+      );
       // Partial/failed fetch: not a real negative — treat like the network
       // failure below rather than redirecting or poisoning the cache.
       if (result.fetchFailed) throw new Error("verification fetch failed");
@@ -80,8 +109,11 @@ export function useRiderVerificationGate(mode: GateMode) {
     setVerified(result.verified);
     setRiderVerificationCache(result);
 
-    if (mode === "require-verified" && !result.verified) {
-      router.replace(result.documentsUploaded ? "/pending-verification" : "/documents");
+    if (mode === "require-verified" && !result.verified && navigationRef.current.isFocused()) {
+      // resetTo: the verification screen becomes the root. A plain replace
+      // left the tabs (Home, its GPS and polls) mounted underneath, so back
+      // from Status showed them for a moment before this gate bounced again.
+      resetTo(result.documentsUploaded ? "/pending-verification" : "/documents");
       return result;
     }
 
@@ -110,12 +142,9 @@ export function useRiderVerificationGate(mode: GateMode) {
     }, [evaluate])
   );
 
-  useEffect(() => {
-    const id = setInterval(() => {
-      void evaluate();
-    }, POLL_INTERVAL_MS);
-    return () => clearInterval(id);
-  }, [evaluate]);
+  // One check at a time (a tick is skipped while the last one waits), paused
+  // in the background. The foreground re-check is the listener below.
+  useSmartPoll(evaluate, { intervalMs: POLL_INTERVAL_MS, enabled: poll && isFocused, refreshOnForeground: false });
 
   // The cache seeded above (peekRiderVerification) only proves the rider was
   // verified as of the last check — potentially made stale by an admin
@@ -134,8 +163,12 @@ export function useRiderVerificationGate(mode: GateMode) {
   const evaluateRef = useRef(evaluate);
   evaluateRef.current = evaluate;
   useEffect(() => {
+    if (!poll) return;
     const handleAppStateChange = (nextState: AppStateStatus) => {
       if (nextState !== "active") return;
+      // Covered by another screen: that screen's own gate (or this one's
+      // focus re-check on return) handles it.
+      if (!navigationRef.current.isFocused()) return;
       // Only show the blocking spinner (which unmounts the whole
       // `(tabs)` tree, including home.tsx — see _layout.tsx's `checking ||
       // !verified` guard) when we don't already have a confirmed verified
@@ -150,7 +183,7 @@ export function useRiderVerificationGate(mode: GateMode) {
       // is already in progress"), and with no try/catch anywhere in that
       // chain it surfaced as a crash/refresh loop right after granting
       // background location. evaluate() below still runs every time and
-      // still redirects immediately via its own router.replace if
+      // still redirects immediately (resetTo) if
       // verification status genuinely changed — this only skips the extra
       // blank-spinner interruption (and the unmount it causes) for the
       // common case of re-confirming a rider who was already verified.
@@ -159,7 +192,7 @@ export function useRiderVerificationGate(mode: GateMode) {
     };
     const sub = AppState.addEventListener("change", handleAppStateChange);
     return () => sub.remove();
-  }, []);
+  }, [poll]);
 
   return {
     checking,

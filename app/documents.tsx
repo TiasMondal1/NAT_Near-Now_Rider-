@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   Image,
+  KeyboardAvoidingView,
   Modal,
   ScrollView,
   StyleSheet,
@@ -17,6 +18,7 @@ import { Stack, useRouter, useFocusEffect } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
 import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../constants/theme";
+import { ScreenHeader } from "../components/ScreenHeader";
 import { getSession } from "../session";
 import {
   DOC_NUMBER_FORMATS,
@@ -36,6 +38,11 @@ import {
 import { fetchRiderProfile } from "../lib/riderVerification";
 import { peekRiderVerification } from "../lib/riderVerificationCache";
 import VerificationNavBar from "../components/VerificationNavBar";
+import { goBackOr, resetTo, useHardwareBack } from "../lib/navigation";
+import { areTabsMounted } from "../lib/tabsPresence";
+import { prepareImageForUpload } from "../lib/preparePhoto";
+import { markPickDone, markPickStarted, recoverInterruptedPick } from "../lib/pickRecovery";
+import { DOCUMENTS_PICKER, INTERRUPTED_PICK_MESSAGE } from "../lib/photoRules";
 
 // Returned by saveOne when a document was attempted but did not save
 // (validation or upload failure), so handleSaveAll can report honestly
@@ -59,6 +66,7 @@ const DOCUMENT_SECTIONS = [
 // sees it, so a 4.5-5 MB file failed with only "Failed to save document" (R1, near-and-now docs/bug-register-2026-12.md).
 const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB
 const FORMATS_DISCLAIMER = "Accepted formats: JPG, PNG, WEBP, PDF · Max size 4MB";
+const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"] as const;
 
 type DocKey = RequiredDocKey;
 type DocsState = Record<DocKey, VerificationDocument | null>;
@@ -121,6 +129,12 @@ export default function DocumentsScreen() {
   // real content immediately instead of a blank spinner — the effect below
   // still re-fetches fresh data in the background regardless.
   const cached = peekRiderVerification();
+  // A verified rider who opened this from Profile, over the tabs. The
+  // onboarding nav bar (Details / Status steps) made no sense there: its
+  // Status tab led to a "pending" screen and Details to a read-only form
+  // with a Logout button. They get a plain back arrow instead, and go back
+  // to Profile after submitting. Decided once, at mount.
+  const [overTabs] = useState(() => areTabsMounted() && cached?.verified === true);
   const cachedSeed = cached ? docsToState(cached.documents) : null;
   const [loading, setLoading] = useState(!cached);
   const [token, setToken] = useState<string | null>(null);
@@ -145,11 +159,17 @@ export default function DocumentsScreen() {
   // network blip) the moment this screen regains focus, mirroring
   // signup.tsx's profileFetchedRef fix for the identical symptom.
   const docsFetchedRef = useRef(false);
+  // The first load failed: an error with Try again instead of empty cards
+  // that read as "nothing uploaded".
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  // Numbers the rider typed: a (re)load never overwrites them.
+  const typedKeysRef = useRef<Set<DocKey>>(new Set());
 
   const loadDocuments = async () => {
     const session = await getSession();
     if (!session?.token) {
-      router.replace("/phone");
+      resetTo("/phone");
       return;
     }
     setToken(session.token);
@@ -159,13 +179,18 @@ export default function DocumentsScreen() {
         fetchVerificationDocuments(session.token),
       ]);
       docsFetchedRef.current = true;
+      setLoadFailed(false);
       setVehicleType((profile?.vehicle_type as VehicleType | null) ?? null);
       const { docs: next, numbers: nextNumbers } = docsToState(docs);
       setServerDocs(next);
-      setNumbers(nextNumbers);
+      setNumbers((prev) => {
+        const merged = { ...nextNumbers };
+        for (const k of typedKeysRef.current) merged[k] = prev[k];
+        return merged;
+      });
     } catch {
-      /* non-fatal — screen still renders with empty state, self-heals via
-         the useFocusEffect below */
+      // Self-heals via the useFocusEffect below or Try again.
+      if (!docsFetchedRef.current) setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -173,7 +198,6 @@ export default function DocumentsScreen() {
 
   useEffect(() => {
     loadDocuments();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Self-heals a failed (or not-yet-attempted) first fetch the moment this
@@ -184,7 +208,6 @@ export default function DocumentsScreen() {
       if (!docsFetchedRef.current) {
         void loadDocuments();
       }
-      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [])
   );
 
@@ -192,19 +215,29 @@ export default function DocumentsScreen() {
     (g) => g.groupKey !== "vehicle_registration" || isVehicleRegistrationRequired(vehicleType)
   );
 
-  const applyPickedImage = (key: DocKey, asset: ImagePicker.ImagePickerAsset) => {
-    const mimeType = asset.mimeType || "image/jpeg";
-    if (asset.fileSize && asset.fileSize > MAX_FILE_SIZE_BYTES) {
-      Alert.alert("File too large", FORMATS_DISCLAIMER);
+  // Shrinks the photo to 1600 px first and checks the 4 MB limit on the file
+  // that will really be sent: the check used to run on the camera original,
+  // so a normal 5-8 MB photo was refused.
+  const applyPickedImage = async (key: DocKey, asset: ImagePicker.ImagePickerAsset) => {
+    const prepared = await prepareImageForUpload(asset, {
+      allowedTypes: ALLOWED_IMAGE_TYPES,
+      maxBytes: MAX_FILE_SIZE_BYTES,
+      formatsHint: FORMATS_DISCLAIMER,
+    });
+    if (!prepared.ok) {
+      Alert.alert(prepared.error.startsWith("File too large") ? "File too large" : "Unsupported file", FORMATS_DISCLAIMER);
       return;
     }
+    const { uri, type, size } = prepared;
+    // A re-encoded photo is a JPEG: keep the name's extension true to it.
+    const baseName = asset.fileName ? asset.fileName.replace(/\.[^./]+$/, "") : key;
     setPendingFiles((prev) => ({
       ...prev,
       [key]: {
-        uri: asset.uri,
-        name: asset.fileName || `${key}.${extFromMime(mimeType)}`,
-        type: mimeType,
-        size: asset.fileSize,
+        uri,
+        name: type === asset.mimeType && asset.fileName ? asset.fileName : `${baseName}.${extFromMime(type)}`,
+        type,
+        size,
       },
     }));
     setFailedKeys((prev) => {
@@ -221,13 +254,19 @@ export default function DocumentsScreen() {
       Alert.alert("Permission needed", "Allow photo library access to upload documents.");
       return;
     }
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ["images"],
-      allowsEditing: false,
-      quality: 0.9,
-    });
+    await markPickStarted(DOCUMENTS_PICKER, key);
+    let result: ImagePicker.ImagePickerResult;
+    try {
+      result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"],
+        allowsEditing: false,
+        quality: 0.9,
+      });
+    } finally {
+      await markPickDone();
+    }
     if (result.canceled || !result.assets?.[0]) return;
-    applyPickedImage(key, result.assets[0]);
+    await applyPickedImage(key, result.assets[0]);
   };
 
   const takePhoto = async (key: DocKey) => {
@@ -236,20 +275,33 @@ export default function DocumentsScreen() {
       Alert.alert("Permission needed", "Allow camera access to take a photo.");
       return;
     }
-    const result = await ImagePicker.launchCameraAsync({
-      mediaTypes: ["images"],
-      allowsEditing: false,
-      quality: 0.9,
-    });
+    await markPickStarted(DOCUMENTS_PICKER, key);
+    let result: ImagePicker.ImagePickerResult;
+    try {
+      result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ["images"],
+        allowsEditing: false,
+        quality: 0.9,
+      });
+    } finally {
+      await markPickDone();
+    }
     if (result.canceled || !result.assets?.[0]) return;
-    applyPickedImage(key, result.assets[0]);
+    await applyPickedImage(key, result.assets[0]);
   };
 
   const pickPdf = async (key: DocKey) => {
-    const result = await DocumentPicker.getDocumentAsync({
-      type: "application/pdf",
-      copyToCacheDirectory: true,
-    });
+    // No recovery for a PDF, but the marker still explains a lost pick.
+    await markPickStarted(DOCUMENTS_PICKER, key);
+    let result: DocumentPicker.DocumentPickerResult;
+    try {
+      result = await DocumentPicker.getDocumentAsync({
+        type: "application/pdf",
+        copyToCacheDirectory: true,
+      });
+    } finally {
+      await markPickDone();
+    }
     if (result.canceled || !result.assets?.[0]) return;
     const asset = result.assets[0];
     if (asset.size && asset.size > MAX_FILE_SIZE_BYTES) {
@@ -267,6 +319,23 @@ export default function DocumentsScreen() {
       return next;
     });
   };
+
+  // Once on mount: stage a photo whose pick was cut off by Android closing
+  // the app (lib/pickRecovery.ts), or say it is gone.
+  const applyPickedImageRef = useRef(applyPickedImage);
+  applyPickedImageRef.current = applyPickedImage;
+  useEffect(() => {
+    let alive = true;
+    void recoverInterruptedPick(DOCUMENTS_PICKER).then((r) => {
+      if (!alive || !r) return;
+      if (!(r.key in SECTION_BY_KEY)) return;
+      if (r.asset) void applyPickedImageRef.current(r.key as DocKey, r.asset);
+      else Alert.alert("Photo not added", INTERRUPTED_PICK_MESSAGE);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // One picker at a time. The three options below close the sheet and open a
   // system picker; a second tap before the sheet had closed started another,
@@ -289,6 +358,28 @@ export default function DocumentsScreen() {
   const [pickerSheetKey, setPickerSheetKey] = useState<DocKey | null>(null);
   const handleUploadPress = (key: DocKey) => {
     setPickerSheetKey(key);
+  };
+
+  const refreshDocAfterUnsureSave = async (authToken: string, key: DocKey, uploadedBefore: string | null) => {
+    try {
+      const docs = await fetchVerificationDocuments(authToken);
+      const fresh = docs.find((d) => d.doc_type === key);
+      if (!fresh?.url || (fresh.uploaded_at ?? null) === uploadedBefore) return;
+      setServerDocs((prev) => ({ ...prev, [key]: fresh }));
+      setPendingFiles((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setFailedKeys((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    } catch {
+      // Still no answer: the card stays marked failed and the rider can retry.
+    }
   };
 
   const saveOne = async (key: DocKey): Promise<VerificationDocument | null | typeof SAVE_FAILED> => {
@@ -322,7 +413,11 @@ export default function DocumentsScreen() {
       });
       if (!res.ok) {
         setFailedKeys((prev) => new Set(prev).add(key));
-        Alert.alert("Upload failed", res.error);
+        Alert.alert(res.unsure ? "No answer yet" : "Upload failed", res.error);
+        // No answer: the upload may have landed. Re-read this one document
+        // (not the whole screen, which would reset typed numbers) and show
+        // it as uploaded if the server has a newer copy.
+        if (res.unsure) void refreshDocAfterUnsureSave(authToken, key, current?.uploaded_at ?? null);
         return SAVE_FAILED;
       }
       setFailedKeys((prev) => {
@@ -336,6 +431,7 @@ export default function DocumentsScreen() {
       // file", counts toward submission) when nothing is on the server.
       const mergedDoc = { ...res.document, url: res.document.url ?? current?.url ?? null };
       setServerDocs((prev) => ({ ...prev, [key]: mergedDoc }));
+      typedKeysRef.current.delete(key);
       setPendingFiles((prev) => {
         const next = { ...prev };
         delete next[key];
@@ -374,6 +470,7 @@ export default function DocumentsScreen() {
                 return;
               }
               setServerDocs((prev) => ({ ...prev, [key]: null }));
+              typedKeysRef.current.delete(key);
               setNumbers((prev) => ({ ...prev, [key]: "" }));
               setPendingFiles((prev) => {
                 const next = { ...prev };
@@ -384,7 +481,10 @@ export default function DocumentsScreen() {
                 Alert.alert(
                   "Sent back for re-verification",
                   "Editing an approved document means your account needs to be re-verified before you can go online again.",
-                  [{ text: "OK", onPress: () => router.replace("/pending-verification") }]
+                  // resetTo: Status becomes the root. Over the tabs a replace
+                  // left them (and Home's GPS) mounted under a rider who can
+                  // no longer go online.
+                  [{ text: "OK", onPress: () => resetTo("/pending-verification") }]
                 );
               }
             } finally {
@@ -396,12 +496,17 @@ export default function DocumentsScreen() {
     );
   };
 
+  // Synchronous double-tap guard: `saving` only disables the button after a
+  // re-render, so two quick taps ran the whole upload batch twice.
+  const savingAllRef = useRef(false);
   const handleSaveAll = async () => {
+    if (savingAllRef.current) return;
     if (!vehicleType) {
       // null both when the account truly lacks one and when the profile
       // fetch failed — don't blame the account for a network error.
       if (!docsFetchedRef.current) {
-        Alert.alert("Couldn't load your profile", "Check your connection and pull to refresh, then try again.");
+        // There is no pull-to-refresh here: point at what does exist.
+        Alert.alert("Couldn't load your profile", "Check your connection, tap Try again at the top, then submit again.");
       } else {
         Alert.alert(
           "Vehicle type missing",
@@ -410,6 +515,7 @@ export default function DocumentsScreen() {
       }
       return;
     }
+    savingAllRef.current = true;
     setSaving(true);
     suspendedRef.current = false;
     try {
@@ -425,7 +531,7 @@ export default function DocumentsScreen() {
         Alert.alert(
           "Sent back for re-verification",
           "Editing an approved document means your account needs to be re-verified.",
-          [{ text: "OK", onPress: () => router.replace("/pending-verification") }]
+          [{ text: "OK", onPress: () => resetTo("/pending-verification") }]
         );
         return;
       }
@@ -446,15 +552,44 @@ export default function DocumentsScreen() {
           ? "Your documents have been submitted. Our team will verify them before you can go online."
           : "Upload the remaining documents to complete verification.",
         anySubmitted
-          ? [{ text: "OK", onPress: () => router.replace("/billing-info") }]
+          ? [{ text: "OK", onPress: () => (overTabs ? goBackOr("/(tabs)/profile") : router.replace("/billing-info")) }]
           : undefined
       );
     } catch {
       Alert.alert("Error", "Failed to save one or more documents. Please try again.");
     } finally {
+      savingAllRef.current = false;
       setSaving(false);
     }
   };
+
+  // Picked files and typed numbers live only in this screen until Submit.
+  // Leaving (back, or a nav-bar tab) dropped every photo with no word, and
+  // the rider had to shoot them all again.
+  const hasUnsavedWork =
+    Object.keys(pendingFiles).length > 0 ||
+    DOCUMENT_SECTIONS.some(
+      (d) => (numbers[d.key] ?? "").trim().toUpperCase() !== (serverDocs[d.key]?.number ?? "")
+    );
+  const confirmLeave = (go: () => void) => {
+    if (!hasUnsavedWork) {
+      go();
+      return;
+    }
+    Alert.alert("Discard unsaved documents?", "The files you picked and the numbers you typed haven't been submitted yet.", [
+      { text: "Keep editing", style: "cancel" },
+      { text: "Discard", style: "destructive", onPress: go },
+    ]);
+  };
+  // Over the tabs back pops to Profile. In onboarding, Status is the hub:
+  // back goes there instead of closing the app.
+  const leave = () => goBackOr(overTabs ? "/(tabs)/profile" : "/pending-verification");
+  // Ignored while submitting: the batch would carry on with nobody watching
+  // its result (a suspension or a failed file would go unseen).
+  useHardwareBack(() => {
+    if (!savingAllRef.current) confirmLeave(leave);
+    return true;
+  });
 
   type StatusBadge = { icon: React.ComponentProps<typeof MaterialCommunityIcons>["name"]; text: string; color: string };
 
@@ -462,10 +597,10 @@ export default function DocumentsScreen() {
     const rejectedAny = group.members.some(
       (k) => !pendingFiles[k] && serverDocs[k]?.status === "rejected"
     );
-    if (rejectedAny) return { icon: "close-circle", text: "Needs re-upload", color: Colors.danger };
+    if (rejectedAny) return { icon: "close-circle", text: "Needs re-upload", color: Colors.dangerText };
 
     const pendingFileAny = group.members.some((k) => !!pendingFiles[k]);
-    if (pendingFileAny) return { icon: "check-circle-outline", text: "Ready to save", color: Colors.accent };
+    if (pendingFileAny) return { icon: "content-save-outline", text: "Ready to save", color: Colors.accentInk };
 
     // A member with no file uploaded at all yet is still on the rider's side,
     // not the admin's — check this before "Verified"/"Pending review" below.
@@ -473,9 +608,9 @@ export default function DocumentsScreen() {
     if (missingAny) return null;
 
     const allApproved = group.members.every((k) => serverDocs[k]?.status === "approved");
-    if (allApproved) return { icon: "check-circle", text: "Verified", color: Colors.success };
+    if (allApproved) return { icon: "check-circle", text: "Verified", color: Colors.successText };
 
-    return { icon: "clock-outline", text: "Pending review", color: Colors.warning };
+    return { icon: "clock-outline", text: "Pending review", color: Colors.warningText };
   };
 
   if (loading) {
@@ -489,13 +624,68 @@ export default function DocumentsScreen() {
     );
   }
 
+  const retryLoad = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await loadDocuments();
+    } finally {
+      setRetrying(false);
+    }
+  };
+  // No documents known at all (no cache, first load failed): the cards would
+  // only show "Upload ..." as if nothing were on file.
+  const nothingKnown = loadFailed && !cached;
+
   return (
     <SafeAreaView style={styles.safe} edges={["top", "left", "right"]}>
-      <Stack.Screen options={{ animation: "fade" }} />
+      {/* No swipe-back with unsaved work or mid-submit; the arrow and
+          Android back ask first instead. */}
+      <Stack.Screen options={{ animation: "fade", gestureEnabled: !hasUnsavedWork && !saving }} />
 
-      <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
-        <VerificationNavBar active="documents" />
+      {/* Padding on both platforms: with edge-to-edge Android no longer
+          resizes the window, so document number fields stayed under the keys. */}
+      {/* Opened from Profile: the same stack header as Notifications and
+          Preferences, fixed above the scroll. */}
+      {overTabs ? (
+        <ScreenHeader
+          title="Documents"
+          onBack={() => {
+            if (!savingAllRef.current) confirmLeave(leave);
+          }}
+        />
+      ) : null}
+      <KeyboardAvoidingView style={styles.flex} behavior="padding">
+      <ScrollView
+        contentContainerStyle={styles.scroll}
+        showsVerticalScrollIndicator={false}
+        // The first tap on Submit used to only close the keyboard.
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+      >
+        {overTabs ? null : <VerificationNavBar active="documents" onBeforeNavigate={confirmLeave} />}
 
+        {loadFailed && (
+          <View style={styles.loadErrorCard} accessibilityRole="alert">
+            <MaterialCommunityIcons name="wifi-alert" size={20} color={Colors.warningText} />
+            <View style={styles.loadErrorCopy}>
+              <Text style={styles.loadErrorTitle}>
+                {nothingKnown ? "Couldn't load your documents" : "Couldn't refresh your documents"}
+              </Text>
+              <Text style={styles.loadErrorText}>Check your connection and try again.</Text>
+            </View>
+            <TouchableOpacity style={styles.loadErrorButton} onPress={retryLoad} disabled={retrying} activeOpacity={0.85}>
+              {retrying ? (
+                <ActivityIndicator color={Colors.accent} size="small" />
+              ) : (
+                <Text style={styles.loadErrorButtonText}>Try again</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {!nothingKnown && (
+        <>
         <View style={styles.notice}>
           <MaterialCommunityIcons name="shield-lock-outline" size={22} color={Colors.accent} />
           <Text style={styles.noticeText}>
@@ -515,9 +705,9 @@ export default function DocumentsScreen() {
                 </View>
                 <View style={styles.sectionCopy}>
                   <Text style={styles.sectionTitle}>{group.headerLabel}</Text>
-                  <Text style={styles.sectionDescription}>
-                    {status ? status.text : "Required for verification"}
-                  </Text>
+                  {/* The badge already shows the status; the line only says
+                      why an untouched card matters (was the same words twice). */}
+                  {!status && <Text style={styles.sectionDescription}>Required for verification</Text>}
                 </View>
                 {status && (
                   <View style={[styles.statusBadge, { backgroundColor: status.color + "15" }]}>
@@ -535,7 +725,10 @@ export default function DocumentsScreen() {
                   <TextInput
                     style={styles.input}
                     value={numbers[numberSection.key]}
-                    onChangeText={(text) => setNumbers((prev) => ({ ...prev, [numberSection.key]: text }))}
+                    onChangeText={(text) => {
+                      typedKeysRef.current.add(numberSection.key);
+                      setNumbers((prev) => ({ ...prev, [numberSection.key]: text }));
+                    }}
                     placeholder={numberSection.placeholder}
                     placeholderTextColor={Colors.textMuted}
                     autoCapitalize="characters"
@@ -621,7 +814,7 @@ export default function DocumentsScreen() {
                           <>
                             <Image source={{ uri: previewUri }} style={styles.preview} />
                             <View style={styles.changeOverlay}>
-                              <MaterialCommunityIcons name="camera" size={16} color="#fff" />
+                              <MaterialCommunityIcons name="camera" size={16} color={Colors.accentText} />
                               <Text style={styles.changeText}>Change</Text>
                             </View>
                           </>
@@ -643,7 +836,11 @@ export default function DocumentsScreen() {
                           const sizeLabel = pendingFile?.size
                             ? formatPickedFileSize(pendingFile.size)
                             : doc?.file_size ?? null;
-                          return sizeLabel ? <Text style={styles.fileSizeText}>{sizeLabel}</Text> : null;
+                          return sizeLabel ? (
+                            <Text style={styles.fileSizeText} numberOfLines={1}>
+                              {sizeLabel}
+                            </Text>
+                          ) : null;
                         })()}
                       </View>
                     )}
@@ -680,7 +877,10 @@ export default function DocumentsScreen() {
             </>
           )}
         </TouchableOpacity>
+        </>
+        )}
       </ScrollView>
+      </KeyboardAvoidingView>
 
       <Modal
         visible={pickerSheetKey !== null}
@@ -747,7 +947,33 @@ export default function DocumentsScreen() {
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: Colors.bg },
+  flex: { flex: 1 },
   centered: { flex: 1, alignItems: "center", justifyContent: "center" },
+  loadErrorCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: Spacing.sm,
+    backgroundColor: Colors.warningLight,
+    borderWidth: 1,
+    borderColor: Colors.warningBorder,
+    borderRadius: BorderRadius.lg,
+    padding: Spacing.md,
+  },
+  loadErrorCopy: { flex: 1, minWidth: 160 },
+  loadErrorTitle: { color: Colors.text, fontSize: 14, fontWeight: "700" },
+  loadErrorText: { color: Colors.textSecondary, fontSize: 12, marginTop: 2 },
+  loadErrorButton: {
+    minHeight: 40,
+    paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.md,
+    borderWidth: 1.5,
+    borderColor: Colors.accent,
+    backgroundColor: Colors.card,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  loadErrorButtonText: { color: Colors.accentInk, fontSize: 14, fontWeight: "700" },
   scroll: {
     width: "100%",
     maxWidth: MAX_CONTENT_WIDTH,
@@ -764,7 +990,7 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
     backgroundColor: Colors.accentLight,
     borderWidth: 1,
-    borderColor: Colors.accent + "25",
+    borderColor: Colors.accentBorder,
   },
   noticeText: { flex: 1, color: Colors.accentDark, fontSize: 13, lineHeight: 18 },
   card: {
@@ -820,7 +1046,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   formatHintText: { color: Colors.textMuted, fontSize: 11, fontWeight: "500", marginBottom: Spacing.sm },
-  lengthWarning: { color: Colors.danger, fontSize: 11, fontWeight: "600", marginBottom: Spacing.sm },
+  lengthWarning: { color: Colors.dangerText, fontSize: 11, fontWeight: "600", marginBottom: Spacing.sm },
   memberHeader: { color: Colors.text, fontSize: 12, fontWeight: "700", marginBottom: 6 },
   memberHeaderFirst: { marginTop: Spacing.sm },
   memberBlockSpaced: {
@@ -835,12 +1061,12 @@ const styles = StyleSheet.create({
     gap: 6,
     backgroundColor: Colors.dangerLight,
     borderWidth: 1,
-    borderColor: Colors.danger + "30",
+    borderColor: Colors.dangerBorder,
     borderRadius: BorderRadius.sm,
     padding: Spacing.sm,
     marginBottom: Spacing.sm,
   },
-  rejectionText: { color: Colors.danger, fontSize: 12, fontWeight: "600", flex: 1, lineHeight: 16 },
+  rejectionText: { color: Colors.dangerText, fontSize: 12, fontWeight: "600", flex: 1, lineHeight: 16 },
   uploadArea: {
     height: 130,
     borderWidth: 1.5,
@@ -852,8 +1078,8 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     overflow: "hidden",
   },
-  uploadAreaFilled: { borderStyle: "solid", borderColor: Colors.accent + "50" },
-  uploadAreaFailed: { borderStyle: "solid", borderColor: Colors.danger + "60" },
+  uploadAreaFilled: { borderStyle: "solid", borderColor: Colors.accentBorder },
+  uploadAreaFailed: { borderStyle: "solid", borderColor: Colors.dangerBorder },
   uploadIcon: {
     width: 44,
     height: 44,
@@ -878,14 +1104,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 6,
   },
-  changeText: { color: "#fff", fontSize: 11, fontWeight: "600" },
+  changeText: { color: Colors.accentText, fontSize: 11, fontWeight: "600" },
   pdfChip: { alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: Spacing.lg },
   pdfChipText: { color: Colors.text, fontSize: 13, fontWeight: "600" },
   fileMetaRow: { flexDirection: "row", justifyContent: "space-between", marginTop: 6 },
-  formatsHint: { color: Colors.textMuted, fontSize: 10 },
-  fileSizeText: { color: Colors.textMuted, fontSize: 10, fontWeight: "600" },
+  formatsHint: { flex: 1, color: Colors.textMuted, fontSize: 10 },
+  fileSizeText: { flexShrink: 0, marginLeft: Spacing.sm, color: Colors.textMuted, fontSize: 10, fontWeight: "600" },
   deleteBtn: { flexDirection: "row", alignItems: "center", gap: 5, marginTop: Spacing.sm, alignSelf: "flex-start" },
-  deleteBtnText: { color: Colors.danger, fontSize: 12, fontWeight: "600" },
+  deleteBtnText: { color: Colors.dangerText, fontSize: 12, fontWeight: "600" },
   submitButton: {
     height: 54,
     borderRadius: BorderRadius.md,
@@ -895,16 +1121,16 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     gap: Spacing.sm,
     marginTop: Spacing.sm,
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.25,
+    shadowOpacity: 0.15,
     shadowRadius: 8,
     elevation: 4,
   },
   submitText: { color: Colors.accentText, fontSize: 16, fontWeight: "700" },
   disabled: { opacity: 0.55 },
 
-  pickerOverlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.45)", justifyContent: "flex-end" },
+  pickerOverlay: { flex: 1, backgroundColor: Colors.overlay, justifyContent: "flex-end" },
   pickerCard: {
     backgroundColor: Colors.card,
     borderTopLeftRadius: BorderRadius.xl,

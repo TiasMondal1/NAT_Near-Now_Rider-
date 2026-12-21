@@ -1,15 +1,18 @@
 /**
- * Developer tools — testing aids. Only dev clients and preview builds contain
- * them (lib/devTools.ts DEV_TOOLS_AVAILABLE); in any other build this screen
- * sends the visitor away. Opened from the entry that appears next to the
- * build number after it has been tapped seven times.
+ * Developer tools — testing and support aids. Every build has this screen,
+ * production included, but it renders nothing and leaves unless the tools
+ * are unlocked on this phone (lib/useDevToolsUnlocked.ts), so a deep link
+ * (nearandnow-delivery://dev-tools) cannot open it without the password.
+ * Opened from the entry that appears next to the build number once unlocked.
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Platform,
   ScrollView,
+  Share,
   StyleSheet,
   Switch,
   Text,
@@ -17,14 +20,20 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
 import Constants from "expo-constants";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../constants/theme";
+import { ScreenHeader } from "../components/ScreenHeader";
 import { API_CONFIG, APP_ENV } from "../constants/config";
 import { getSession, type UserSession } from "../session";
 import { APP_VERSION, BUILD_NUMBER } from "../lib/appVersion";
 import { captureException, isCrashReportingActive } from "../lib/crashReporting";
+import { clearCachedData, pingServer, reRegisterPush, refreshOrdersNow, resetLocationSharing, stopAllAlerts } from "../lib/devDiagnostics";
+import { formatActivityLog, getLogEntries, health } from "../lib/diagnosticsLog";
+import { ACTIVE_ORDERS_ROUTE, ago, OFFERS_ROUTE, type DeviceSnapshot } from "../lib/diagnosticsRules";
+import { deviceSnapshot } from "../lib/problemReport";
+import { useDevToolsUnlocked } from "../lib/useDevToolsUnlocked";
+import ProblemReportSheet from "../components/ProblemReportSheet";
 import { CHECK_LIST, runDiagnostics, type CheckResult, type CheckStatus } from "../lib/diagnostics";
 import {
   DEMO_DELIVERY_OTP,
@@ -36,7 +45,6 @@ import {
 } from "../lib/demoDelivery";
 import {
   DEMO_ORDER_DELAY_MS,
-  DEV_TOOLS_AVAILABLE,
   cancelDemoDelivery,
   clearDemoSession,
   getDemoDelivery,
@@ -46,14 +54,17 @@ import {
   setDevToolsEnabled,
   startDemoDelivery,
 } from "../lib/devTools";
+import { goBackOr, openHome, openScreen, useHardwareBackTo } from "../lib/navigation";
+import { getLastOfferRingError, LOCK_SCREEN_ALERTS_AVAILABLE } from "../lib/offerRingAlert";
 import { isSupabaseConfigured } from "../lib/supabase";
+import { kindLabel, updatedLabel, weatherDebugState } from "../lib/weather";
 
 type IconName = React.ComponentProps<typeof MaterialCommunityIcons>["name"];
 
 const STATUS_STYLE: Record<CheckStatus, { icon: IconName; color: string }> = {
-  pass: { icon: "check-circle", color: Colors.success },
-  warn: { icon: "alert", color: Colors.warning },
-  fail: { icon: "close-circle", color: Colors.danger },
+  pass: { icon: "check-circle", color: Colors.successText },
+  warn: { icon: "alert", color: Colors.warningText },
+  fail: { icon: "close-circle", color: Colors.dangerText },
   skip: { icon: "minus-circle-outline", color: Colors.textMuted },
 };
 
@@ -66,13 +77,27 @@ const DEVICE_LABEL =
 
 const extra = (Constants.expoConfig?.extra ?? {}) as { googleMapsApiKey?: string; eas?: { projectId?: string } };
 
+/** One line on the shared weather (lib/weather): the rounded place, where it came from, and what is shown. */
+function describeWeather(): string {
+  const w = weatherDebugState();
+  const where = w.place ? `Area ${w.place} (${w.fallback ? "saved or default, no live position" : "live position"})` : "No area yet";
+  const shown = w.shown
+    ? `${Math.round(w.shown.tempC)}° ${kindLabel(w.shown.kind, w.shown.isDay)}, ${updatedLabel(w.shown.fetchedAt, Date.now()).toLowerCase()}`
+    : "nothing shown";
+  return `${where} · ${shown}${w.requesting ? " · asking now" : ""}. Open-Meteo, at most every 20 min, only for the screen in front.`;
+}
+
 /** Rendering this throws, which is the point: it shows the app's crash screen. */
 function CrashNow(): ReactNode {
   throw new Error("Test crash from the developer tools");
 }
 
 export default function DevToolsScreen() {
-  const router = useRouter();
+  // Opened from Profile or the phone screen: back pops there, or goes to the
+  // splash (which routes the rider) when there is no history.
+  useHardwareBackTo("/");
+  // null while the flag is read, false on the way out (locked or deep link).
+  const unlocked = useDevToolsUnlocked("/");
 
   const [session, setSession] = useState<UserSession | null>(null);
   const [results, setResults] = useState<Record<string, CheckResult>>({});
@@ -83,31 +108,75 @@ export default function DevToolsScreen() {
   const [savedLogin, setSavedLogin] = useState<{ name: string; phone?: string; expiresAt: number } | null>(null);
   const [notifying, setNotifying] = useState(false);
   const [crash, setCrash] = useState(false);
-  // Redraws the demo order's status line once a second.
+  // Redraws the demo order's status line and the health counters once a second.
   const [, setTick] = useState(0);
   const mountedRef = useRef(true);
+  // A ref, not state: a fast double tap gets past `starting` before it re-renders.
+  const simulatingRef = useRef(false);
+  const [snapshot, setSnapshot] = useState<DeviceSnapshot | null>(null);
+  // Fix actions running now, per button: a slow ping must not block Stop ringing.
+  const [busy, setBusy] = useState<Record<string, boolean>>({});
+  const actionsRef = useRef(new Set<string>());
+  const [reporting, setReporting] = useState(false);
 
   const refreshSavedLogin = useCallback(async () => {
     const s = await loadDemoSession();
     if (mountedRef.current) setSavedLogin(s ? { name: s.user.name, phone: s.user.phone, expiresAt: s.expiresAt } : null);
   }, []);
 
+  const reloadSnapshot = useCallback(() => {
+    void deviceSnapshot()
+      .then((s) => {
+        if (mountedRef.current) setSnapshot(s);
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
-    if (!DEV_TOOLS_AVAILABLE) {
-      router.replace("/");
-      return;
-    }
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Nothing is read (and no timer runs) until the tools are known to be unlocked.
+  useEffect(() => {
+    if (unlocked !== true) return;
     void getSession().then((s) => {
       if (mountedRef.current) setSession(s?.token && !s.needsSignupCompletion ? s : null);
     });
     void refreshSavedLogin();
+    reloadSnapshot();
     const ticker = setInterval(() => setTick((t) => t + 1), 1000);
+    // Back from the phone's settings (a permission changed): read it again.
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state === "active") reloadSnapshot();
+    });
     return () => {
-      mountedRef.current = false;
       clearInterval(ticker);
+      sub.remove();
     };
-  }, [router, refreshSavedLogin]);
+  }, [refreshSavedLogin, reloadSnapshot, unlocked]);
+
+  const runAction = useCallback(
+    async (key: string, title: string, fn: () => Promise<string>) => {
+      if (actionsRef.current.has(key)) return;
+      actionsRef.current.add(key);
+      setBusy((b) => ({ ...b, [key]: true }));
+      try {
+        Alert.alert(title, await fn());
+      } catch (e) {
+        Alert.alert(title, e instanceof Error ? e.message : "Failed");
+      } finally {
+        actionsRef.current.delete(key);
+        if (mountedRef.current) {
+          setBusy((b) => ({ ...b, [key]: false }));
+          reloadSnapshot();
+        }
+      }
+    },
+    [reloadSnapshot]
+  );
 
   const runChecks = useCallback(async () => {
     if (running) return;
@@ -124,7 +193,8 @@ export default function DevToolsScreen() {
   }, [running]);
 
   const simulate = useCallback(async () => {
-    if (starting) return;
+    if (simulatingRef.current) return;
+    simulatingRef.current = true;
     setStarting(true);
     setDemoNote(null);
     try {
@@ -133,9 +203,10 @@ export default function DevToolsScreen() {
       if (!res.ok) Alert.alert("Demo order not started", res.reason);
       else if (res.notification) setDemoNote(`No notification will be shown: ${res.notification}`);
     } finally {
+      simulatingRef.current = false;
       if (mountedRef.current) setStarting(false);
     }
-  }, [scenario, starting]);
+  }, [scenario]);
 
   const testNotification = useCallback(async () => {
     if (notifying) return;
@@ -169,15 +240,19 @@ export default function DevToolsScreen() {
     await refreshSavedLogin();
   }, [refreshSavedLogin]);
 
+  // useDevToolsUnlocked sees the change and leaves the screen.
   const hideTools = useCallback(async () => {
     await setDevToolsEnabled(false);
-    Alert.alert("Developer tools hidden", "Tap the build number 7 times to show them again.");
-    if (router.canGoBack()) router.back();
-    else router.replace("/");
-  }, [router]);
+    Alert.alert("Developer tools hidden", "Tap the build number 7 times and enter the password to show them again.");
+  }, []);
 
   if (crash) return <CrashNow />;
-  if (!DEV_TOOLS_AVAILABLE) return null;
+  if (!unlocked) return null;
+
+  const now = Date.now();
+  const logCount = getLogEntries().length;
+  const failure = health.lastFailure;
+  const lastOk = (route: string) => (health.lastOkByRoute[route] ? `ok ${ago(health.lastOkByRoute[route], now)}` : "no answer yet");
 
   const demo = getDemoDelivery();
   const demoLive = isDemoLive(demo);
@@ -209,24 +284,14 @@ export default function DevToolsScreen() {
 
   return (
     <SafeAreaView style={styles.safe}>
-      <View style={styles.header}>
-        <TouchableOpacity
-          onPress={() => (router.canGoBack() ? router.back() : router.replace("/"))}
-          style={styles.backBtn}
-          accessibilityRole="button"
-          accessibilityLabel="Back"
-        >
-          <MaterialCommunityIcons name="arrow-left" size={22} color={Colors.text} />
-        </TouchableOpacity>
-        <Text style={styles.title}>Developer tools</Text>
-        <View style={{ width: 40 }} />
-      </View>
+      <ScreenHeader title="Developer tools" onBack={() => goBackOr("/")} />
 
       <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
         <View style={styles.notice}>
-          <MaterialCommunityIcons name="flask-outline" size={20} color={Colors.warning} />
+          <MaterialCommunityIcons name="flask-outline" size={20} color={Colors.warningText} />
           <Text style={styles.noticeText}>
-            Testing aids only. They exist in development and preview builds, never in the Play Store build.
+            Unlocked on this phone only. Demo orders and the demo login never reach the server. Hide the tools when
+            you are done.
           </Text>
         </View>
 
@@ -294,6 +359,131 @@ export default function DevToolsScreen() {
           </View>
         </Section>
 
+        <Section title="App health" card>
+          <Row label="Offers check" value={lastOk(OFFERS_ROUTE)} />
+          <Row label="Active order check" value={lastOk(ACTIVE_ORDERS_ROUTE)} />
+          <Row
+            label="Last push"
+            value={
+              health.lastPush
+                ? `${health.lastPush.type} ${ago(health.lastPush.at, now)}${health.lastPush.background ? " (bg)" : ""}`
+                : "none since start"
+            }
+          />
+          <Row
+            label="Last failure"
+            value={failure ? `${failure.method} ${failure.route} ${failure.status ?? "no response"} ${ago(failure.at, now)}` : "none"}
+            bad={!!failure && now - failure.at < 5 * 60_000}
+          />
+          <Row label="Requests" value={`${health.requestsOk} ok · ${health.requestsFailed} failed · ${health.slowRequests} slow`} />
+          <Row label="Notifications" value={snapshot?.notifications ?? "…"} bad={snapshot?.notifications === "NOT allowed"} />
+          <Row label="Push token" value={snapshot?.pushRegistered ?? "…"} />
+          <Row label="Location permission" value={snapshot?.locationPermission ?? "…"} />
+          <Row label="Location sharing" value={snapshot?.locationSharing ?? "…"} />
+          <Row label="Ringing now" value={snapshot?.ringing ?? "…"} />
+          <Row label="Alert channels" value={snapshot?.alertChannels ?? "…"} bad={/BLOCKED|sound OFF/.test(snapshot?.alertChannels ?? "")} />
+          <Row label="Live updates" value={snapshot?.realtime ?? "…"} last />
+        </Section>
+        {failure ? (
+          <Text style={styles.hint}>
+            Last failure: {failure.method} {failure.route}: {failure.message}
+          </Text>
+        ) : null}
+
+        <Section title="Fix a stuck app">
+          <Button
+            label="Ping server"
+            icon="access-point-network"
+            busy={!!busy.ping}
+            onPress={() =>
+              runAction("ping", "Ping server", async () => {
+                const r = await pingServer();
+                return r.ok ? `Server answered in ${r.ms} ms (${r.detail}).` : `Server problem: ${r.detail}.`;
+              })
+            }
+          />
+          <Button
+            label="Refresh offers and orders"
+            icon="refresh"
+            onPress={() =>
+              runAction("refresh", "Refresh", async () => {
+                refreshOrdersNow();
+                return "Home is fetching offers and the active order now.";
+              })
+            }
+          />
+          <Button
+            label="Stop ringing and clear alerts"
+            icon="bell-off-outline"
+            onPress={() =>
+              runAction("stop", "Stop ringing", async () => {
+                await stopAllAlerts();
+                return "Ringing stopped and notifications cleared.";
+              })
+            }
+          />
+          <Button
+            label="Reset location sharing"
+            icon="crosshairs-gps"
+            busy={!!busy.location}
+            onPress={() =>
+              runAction("location", "Location sharing", async () =>
+                (await resetLocationSharing()) === "reset"
+                  ? "Reset. It starts again when the app goes to the background while you are online."
+                  : "Not running. It runs only while you are online and the app is in the background."
+              )
+            }
+          />
+          <Button
+            label="Re-register for pushes"
+            icon="bell-plus-outline"
+            busy={!!busy.push}
+            onPress={() =>
+              runAction("push", "Push registration", async () => {
+                const r = await reRegisterPush();
+                return r.ok ? "Push token saved on the server." : `Failed: ${r.reason}`;
+              })
+            }
+          />
+          <Button
+            label="Clear cached data"
+            icon="broom"
+            onPress={() =>
+              runAction("cache", "Cached data", async () => {
+                clearCachedData();
+                return "Cleared. You stay logged in.";
+              })
+            }
+          />
+          <Text style={styles.hint}>
+            Request not showing: Refresh. Ring will not stop: Stop ringing. No pushes: Re-register, then check the
+            notification permission. Location stale with the screen locked: Reset location sharing (a location update
+            can be missed for a few seconds). Only Ping and Re-register make a request.
+          </Text>
+        </Section>
+
+        <Section title="Activity log">
+          <Button
+            label={`View activity log (${logCount} ${logCount === 1 ? "entry" : "entries"})`}
+            icon="text-box-outline"
+            onPress={() => openScreen("/dev-log")}
+          />
+          <Button
+            label="Share the log"
+            icon="share-variant-outline"
+            onPress={() => void Share.share({ message: formatActivityLog() || "(empty log)" }).catch(() => {})}
+          />
+          <Button label="Report a problem" icon="bug-outline" onPress={() => setReporting(true)} />
+          <Text style={styles.hint}>
+            Kept on this phone only (the last 300 lines). It leaves the phone only in a report or when you share it.
+          </Text>
+        </Section>
+
+        <Section title="Weather">
+          <Text style={styles.hint}>{describeWeather()}</Text>
+          <Button label="Weather skies" icon="weather-partly-cloudy" onPress={() => openScreen("/dev-weather")} />
+        </Section>
+
         <Section title="Demo order">
           <Text style={styles.hint}>
             A pretend order that runs through the real screens: the offer on Home, accept, two pickups, the
@@ -328,7 +518,7 @@ export default function DevToolsScreen() {
 
           {demoLive ? (
             <>
-              <Button label="Go to Home" icon="home-outline" onPress={() => router.dismissTo("/(tabs)/home")} />
+              <Button label="Go to Home" icon="home-outline" onPress={openHome} />
               <Button
                 label={demo?.stage === "accepted" ? "Cancel the order (as the customer)" : "Remove the demo order"}
                 icon="close-circle-outline"
@@ -358,6 +548,15 @@ export default function DevToolsScreen() {
             busy={notifying}
           />
           <Text style={styles.hint}>Uses the order alert channel and the order chime.</Text>
+          <Button label="Order alert setup" icon="cellphone-cog" onPress={() => openScreen("/alert-setup")} />
+          <View style={styles.card}>
+            <Row label="Ringing alert" value={LOCK_SCREEN_ALERTS_AVAILABLE ? "In this build" : "Not in this build"} />
+            <Row label="Last ring error" value={getLastOfferRingError() ?? "none"} bad={!!getLastOfferRingError()} last />
+          </View>
+          <Text style={styles.hint}>
+            To see the ringing alert, simulate an order above, go online, then lock the phone or leave the app before
+            it arrives (or while it rings). It is the same path a real request takes.
+          </Text>
         </Section>
 
         <Section title="Crash handling">
@@ -405,13 +604,14 @@ export default function DevToolsScreen() {
               onValueChange={(v) => {
                 if (!v) void hideTools();
               }}
-              trackColor={{ false: Colors.border, true: Colors.accentLight }}
+              trackColor={{ false: Colors.border, true: Colors.accentBorder }}
               thumbColor={Colors.accent}
               accessibilityLabel="Show developer tools"
             />
           </View>
         </Section>
       </ScrollView>
+      <ProblemReportSheet visible={reporting} onClose={() => setReporting(false)} />
     </SafeAreaView>
   );
 }
@@ -430,7 +630,7 @@ function Row({ label, value, last, bad }: { label: string; value: string; last?:
   return (
     <View style={[styles.row, !last && styles.rowBorder]}>
       <Text style={styles.rowLabel}>{label}</Text>
-      <Text style={[styles.rowValue, bad && { color: Colors.danger }]} selectable>
+      <Text style={[styles.rowValue, bad && { color: Colors.dangerText }]} selectable>
         {value}
       </Text>
     </View>
@@ -450,7 +650,7 @@ function Button({
   busy?: boolean;
   tone?: "primary" | "danger";
 }) {
-  const color = tone === "danger" ? Colors.danger : Colors.accent;
+  const color = tone === "danger" ? Colors.dangerText : Colors.accentInk;
   return (
     <TouchableOpacity
       style={[styles.button, { borderColor: color }, busy && { opacity: 0.6 }]}
@@ -467,17 +667,6 @@ function Button({
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: Colors.bg },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.border,
-  },
-  backBtn: { width: 40, height: 40, alignItems: "center", justifyContent: "center" },
-  title: { color: Colors.text, fontSize: 17, fontWeight: "700" },
   scroll: {
     width: "100%",
     maxWidth: MAX_CONTENT_WIDTH,
@@ -515,7 +704,7 @@ const styles = StyleSheet.create({
   rowLabel: { color: Colors.textSecondary, fontSize: 13, flexShrink: 0, maxWidth: "45%" },
   rowValue: { flex: 1, color: Colors.text, fontSize: 13, fontWeight: "600", textAlign: "right" },
   hint: { color: Colors.textMuted, fontSize: 12, lineHeight: 17 },
-  warnText: { color: Colors.danger, fontSize: 12, lineHeight: 17 },
+  warnText: { color: Colors.dangerText, fontSize: 12, lineHeight: 17 },
   summary: { color: Colors.text, fontSize: 13, fontWeight: "600" },
   checkRow: { flexDirection: "row", alignItems: "flex-start", gap: Spacing.sm, paddingVertical: 10 },
   rowDivider: { borderTopWidth: 1, borderTopColor: Colors.border },
@@ -543,7 +732,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.md,
     borderRadius: BorderRadius.md,
     borderWidth: 1.5,
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
   },
   buttonText: { fontSize: 14, fontWeight: "700", flexShrink: 1, textAlign: "center" },
   switchRow: { flexDirection: "row", alignItems: "center", gap: Spacing.md, paddingVertical: Spacing.md },

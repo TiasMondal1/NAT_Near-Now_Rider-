@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   ScrollView,
   StyleSheet,
   Text,
@@ -9,21 +10,24 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { Stack, useRouter } from "expo-router";
+import { Stack, router } from "expo-router";
+import { useIsFocused } from "@react-navigation/native";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../constants/theme";
 import { getSession } from "../session";
-import { apiFetch } from "../constants/api";
+import { apiFetch, POLL_REQUEST } from "../constants/api";
 import { restoreRiderRealtimeSession } from "../lib/riderRealtimeAuth";
 import { useRiderVerificationGate } from "../lib/useRiderVerificationGate";
 import { isVehicleRegistrationRequired, REQUIRED_DOC_KEYS, type RequiredDocKey } from "../lib/riderVerificationDocuments";
 import { fetchBillingInfo } from "../lib/billingInfo";
 import { formatPhoneForDisplay } from "../constants/config";
-import { supabase } from "../lib/supabase";
+import { supabase, uniqueTopicSuffix } from "../lib/supabase";
+import { useSmartPoll } from "../lib/useSmartPoll";
 import { useSupportContacts } from "../lib/supportContacts";
 import { logout } from "../lib/logout";
 import VerificationNavBar from "../components/VerificationNavBar";
 import { callNumber } from "../lib/openLink";
+import { openHome, openScreen, useHardwareBack } from "../lib/navigation";
 
 
 const STEPS = [
@@ -48,7 +52,6 @@ const DOC_LABELS: Record<RequiredDocKey, string> = {
 
 export default function PendingVerificationScreen() {
   const supportContacts = useSupportContacts();
-  const router = useRouter();
   // The gate hook is already the single source of truth for profile/doc
   // state — it fetches on mount, on every screen focus, and every 30s. This
   // screen used to run a second, fully independent profile+docs fetch of its
@@ -65,27 +68,51 @@ export default function PendingVerificationScreen() {
 
   const hasSubmittedDocs = documentsUploaded;
 
+  // Android back. Verified: Home (the tabs already in the stack, or a fresh
+  // stack with them) instead of leaving the app. Not verified: this is the
+  // root of the verification hub, so back leaves the app like any root
+  // screen; if something sits underneath (it can only be screens this rider
+  // may not use yet), popping to it showed them for a moment before their
+  // check sent the rider straight back here, so close the app instead.
+  // Documents, Billing and Details open over this screen and handle their own
+  // back (focus-scoped).
+  useHardwareBack(() => {
+    if (verified) {
+      openHome();
+      return true;
+    }
+    if (router.canGoBack()) {
+      BackHandler.exitApp();
+      return true;
+    }
+    return false;
+  });
+
   // Neither useRiderVerificationGate nor its profile fetch knows about
   // billing/UPI — that lives entirely in billing-info.tsx's own fetch +
   // change-request endpoints — so this screen tracks it separately to know
   // whether the "Upload billing details" step is done.
   const [billingComplete, setBillingComplete] = useState(false);
-  const checkBillingStatus = useCallback(async () => {
+  // Resolves false when the billing read failed, so a tap on "Check
+  // Verification Status" can say so.
+  const checkBillingStatus = useCallback(async (): Promise<boolean> => {
     const session = await getSession();
-    if (!session?.token) return;
+    if (!session?.token) return true;
     try {
       const [info, changeReqJson] = await Promise.all([
-        fetchBillingInfo(session.token),
+        fetchBillingInfo(session.token, POLL_REQUEST),
         apiFetch<{ success: boolean; request: { changes: Record<string, unknown> } | null }>(
           "/delivery-partner/profile-change-request",
-          {},
+          { ...POLL_REQUEST },
           session.token
         ).catch(() => null),
       ]);
       const hasPendingUpi = !!changeReqJson?.request && "upi_id" in changeReqJson.request.changes;
       setBillingComplete(!!info.upiId || hasPendingUpi);
+      return true;
     } catch {
       /* non-fatal — step just shows as not-yet-done */
+      return false;
     }
   }, []);
 
@@ -97,17 +124,23 @@ export default function PendingVerificationScreen() {
   // previously only a manual "Check Verification Status" tap or an
   // unrelated delivery_partners UPDATE ever re-ran this, so a one-off
   // network blip at mount could leave "step 1 of 4" stuck indefinitely even
-  // after the rider genuinely completed billing.
-  useEffect(() => {
-    if (billingComplete) return;
-    const interval = setInterval(() => { void checkBillingStatus(); }, 30_000);
-    return () => clearInterval(interval);
-  }, [billingComplete, checkBillingStatus]);
+  // after the rider genuinely completed billing. One check at a time, paused
+  // in the background, and only while this screen is on top (useSmartPoll).
+  const isFocused = useIsFocused();
+  useSmartPoll(checkBillingStatus, { intervalMs: 30_000, enabled: !billingComplete && isFocused });
 
   const checkApprovalNow = useCallback(async (silent = false) => {
     if (!silent) setRefreshing(true);
     try {
-      await Promise.all([refresh(), checkBillingStatus()]);
+      // Neither call throws: the gate's check returns null when it could not
+      // complete (it sets checkFailed instead) and the billing read returns
+      // false. Offline, the button used to spin and then change nothing.
+      const [result, billingOk] = await Promise.all([refresh({ fresh: true }), checkBillingStatus()]);
+      // null is also "signed out" (the gate has already gone to /phone).
+      const stillSignedIn = !!(await getSession())?.token;
+      if (!silent && stillSignedIn && (result === null || !billingOk)) {
+        Alert.alert("Could not refresh", "Check your connection and try again.");
+      }
     } catch {
       if (!silent) Alert.alert("Could not refresh", "Check your connection and try again.");
     } finally {
@@ -135,7 +168,8 @@ export default function PendingVerificationScreen() {
       if (cancelled || !driverUserId) return;
 
       realtimeChannelRef.current = supabase
-        .channel(`rider-status:${driverUserId}`)
+        // Unique per subscription: Home watches the same row (lib/supabase.ts).
+        .channel(`rider-status:${driverUserId}:${uniqueTopicSuffix()}`)
         .on(
           "postgres_changes",
           {
@@ -145,7 +179,7 @@ export default function PendingVerificationScreen() {
             filter: `user_id=eq.${driverUserId}`,
           },
           () => {
-            void refresh();
+            void refresh({ fresh: true });
             void checkBillingStatus();
           }
         )
@@ -184,7 +218,7 @@ export default function PendingVerificationScreen() {
   if (checking) {
     return (
       <SafeAreaView style={styles.safe}>
-        <Stack.Screen options={{ animation: "fade" }} />
+        <Stack.Screen options={{ animation: "fade", gestureEnabled: verified }} />
         <View style={styles.centered}>
           <ActivityIndicator size="large" color={Colors.accent} />
         </View>
@@ -206,7 +240,7 @@ export default function PendingVerificationScreen() {
 
   return (
     <SafeAreaView style={styles.safe}>
-      <Stack.Screen options={{ animation: "fade" }} />
+      <Stack.Screen options={{ animation: "fade", gestureEnabled: verified }} />
       <ScrollView
         contentContainerStyle={styles.scroll}
         showsVerticalScrollIndicator={false}
@@ -215,7 +249,13 @@ export default function PendingVerificationScreen() {
           <VerificationNavBar active="status" />
 
           <View style={styles.hero}>
-            <View style={styles.heroIcon}>
+            {/* The circle takes the state's own tint (red / green), not the brand's. */}
+            <View
+              style={[
+                styles.heroIcon,
+                isSuspended ? { backgroundColor: Colors.dangerLight } : verified ? { backgroundColor: Colors.successLight } : null,
+              ]}
+            >
               <MaterialCommunityIcons
                 name={isSuspended ? "alert-circle-outline" : verified ? "check-circle-outline" : "timer-sand"}
                 size={34}
@@ -239,7 +279,7 @@ export default function PendingVerificationScreen() {
               <MaterialCommunityIcons name="account-circle-outline" size={22} color={Colors.accent} />
               <View style={{ flex: 1 }}>
                 <Text style={styles.nameText}>{profile.name}</Text>
-                <Text style={[styles.nameMeta, verified && styles.nameMetaVerified]}>
+                <Text style={[styles.nameMeta, isSuspended ? styles.nameMetaSuspended : verified && styles.nameMetaVerified]}>
                   {isSuspended ? "Not allowed to go online" : verified ? "Verified" : "Not verified yet"}
                 </Text>
               </View>
@@ -249,10 +289,12 @@ export default function PendingVerificationScreen() {
           {!isSuspended && verified && (
             <TouchableOpacity
               style={[styles.primaryBtn, { marginBottom: Spacing.md }]}
-              onPress={() => router.replace("/(tabs)/home")}
+              // openHome, not replace: over the tabs a replace mounted a
+              // SECOND copy (two Homes, two GPS loops, two offer rings).
+              onPress={openHome}
               activeOpacity={0.85}
             >
-              <MaterialCommunityIcons name="truck-fast-outline" size={18} color="#fff" />
+              <MaterialCommunityIcons name="truck-fast-outline" size={18} color={Colors.accentText} />
               <Text style={styles.primaryBtnText}>Start Delivering</Text>
             </TouchableOpacity>
           )}
@@ -276,7 +318,7 @@ export default function PendingVerificationScreen() {
                         <MaterialCommunityIcons
                           name={done ? "check" : step.icon}
                           size={14}
-                          color={done ? "#fff" : active ? Colors.accent : Colors.textMuted}
+                          color={done ? Colors.accentText : active ? Colors.accent : Colors.textMuted}
                         />
                       </View>
                       <View style={{ flex: 1 }}>
@@ -329,10 +371,12 @@ export default function PendingVerificationScreen() {
 
                 <TouchableOpacity
                   style={styles.primaryBtn}
-                  onPress={() => router.push("/documents")}
+                  // navigate: opens over Status (back pops here) and a double
+                  // tap cannot stack two copies.
+                  onPress={() => openScreen("/documents")}
                   activeOpacity={0.85}
                 >
-                  <MaterialCommunityIcons name="cloud-upload-outline" size={18} color="#fff" />
+                  <MaterialCommunityIcons name="cloud-upload-outline" size={18} color={Colors.accentText} />
                   <Text style={styles.primaryBtnText}>
                     {docsComplete ? "Review Uploaded Documents" : "Upload Documents"}
                   </Text>
@@ -430,8 +474,10 @@ const styles = StyleSheet.create({
     marginBottom: Spacing.md,
   },
   nameText: { color: Colors.text, fontSize: 16, fontWeight: "700" },
-  nameMeta: { color: Colors.warning, fontSize: 12, fontWeight: "600", marginTop: 2 },
-  nameMetaVerified: { color: Colors.success },
+  nameMeta: { color: Colors.warningText, fontSize: 12, fontWeight: "600", marginTop: 2 },
+  nameMetaVerified: { color: Colors.successText },
+  // Same severity as the red "Account Restricted" hero above.
+  nameMetaSuspended: { color: Colors.dangerText },
   stepsCard: {
     backgroundColor: Colors.card,
     borderRadius: BorderRadius.xl,
@@ -457,8 +503,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  stepDotActive: { backgroundColor: Colors.accentLight, borderColor: Colors.accent + "55" },
-  stepDotDone: { backgroundColor: Colors.accent, borderColor: Colors.accent },
+  stepDotActive: { backgroundColor: Colors.accentLight, borderColor: Colors.accentBorder },
+  // A finished step is a positive state: green tick, never saffron.
+  stepDotDone: { backgroundColor: Colors.success, borderColor: Colors.success },
   stepLabel: { color: Colors.textSecondary, fontSize: 14, fontWeight: "600" },
   stepLabelActive: { color: Colors.text, fontWeight: "700" },
   stepHint: { color: Colors.textMuted, fontSize: 12, marginTop: 2, lineHeight: 17 },
@@ -472,14 +519,14 @@ const styles = StyleSheet.create({
   },
   docsHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   countBadge: {
-    backgroundColor: Colors.warning + "22",
+    backgroundColor: Colors.warningLight,
     borderRadius: BorderRadius.round,
     paddingHorizontal: 10,
     paddingVertical: 4,
   },
-  countBadgeDone: { backgroundColor: Colors.success + "22" },
-  countText: { color: Colors.warning, fontSize: 12, fontWeight: "700" },
-  countTextDone: { color: Colors.success },
+  countBadgeDone: { backgroundColor: Colors.successLight },
+  countText: { color: Colors.warningText, fontSize: 12, fontWeight: "700" },
+  countTextDone: { color: Colors.successText },
   docsDesc: {
     color: Colors.textSecondary,
     fontSize: 13,
@@ -492,12 +539,12 @@ const styles = StyleSheet.create({
     gap: 6,
     backgroundColor: Colors.dangerLight,
     borderWidth: 1,
-    borderColor: Colors.danger + "30",
+    borderColor: Colors.dangerBorder,
     borderRadius: BorderRadius.md,
     padding: Spacing.sm,
     marginBottom: Spacing.sm,
   },
-  rejectionRowText: { color: Colors.danger, fontSize: 12, fontWeight: "600", flex: 1, lineHeight: 16 },
+  rejectionRowText: { color: Colors.dangerText, fontSize: 12, fontWeight: "600", flex: 1, lineHeight: 16 },
   primaryBtn: {
     flexDirection: "row",
     alignItems: "center",
@@ -507,7 +554,7 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.lg,
     paddingVertical: 15,
   },
-  primaryBtnText: { color: "#fff", fontSize: 15, fontWeight: "700" },
+  primaryBtnText: { color: Colors.accentText, fontSize: 15, fontWeight: "700" },
   secondaryBtn: {
     flexDirection: "row",
     alignItems: "center",
@@ -516,11 +563,11 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.card,
     borderRadius: BorderRadius.lg,
     borderWidth: 1.5,
-    borderColor: Colors.accent + "30",
+    borderColor: Colors.accentBorder,
     paddingVertical: 14,
     marginBottom: Spacing.md,
   },
-  secondaryBtnText: { color: Colors.accent, fontSize: 14, fontWeight: "700" },
+  secondaryBtnText: { color: Colors.accentInk, fontSize: 14, fontWeight: "700" },
   helpCard: {
     backgroundColor: Colors.card,
     borderRadius: BorderRadius.xl,
@@ -546,10 +593,10 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     gap: Spacing.sm,
     borderWidth: 1.5,
-    borderColor: Colors.danger + "35",
+    borderColor: Colors.dangerBorder,
     borderRadius: BorderRadius.lg,
     paddingVertical: 14,
     backgroundColor: Colors.dangerLight,
   },
-  logoutText: { color: Colors.danger, fontSize: 15, fontWeight: "700" },
+  logoutText: { color: Colors.dangerText, fontSize: 15, fontWeight: "700" },
 });

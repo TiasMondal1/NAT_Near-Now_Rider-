@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   Image,
+  KeyboardAvoidingView,
   ScrollView,
   StyleSheet,
   Text,
@@ -12,20 +13,25 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { Stack, useRouter, useFocusEffect } from "expo-router";
+import { Stack, useFocusEffect } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../constants/theme";
-import { apiFetch } from "../constants/api";
+import { apiFetch, POLL_REQUEST } from "../constants/api";
+import { useSmartPoll } from "../lib/useSmartPoll";
 import { getSession } from "../session";
 import { uploadRiderImage } from "../lib/storage";
 import { fetchBillingInfo, saveBillingInfo } from "../lib/billingInfo";
 import VerificationNavBar from "../components/VerificationNavBar";
+import { resetTo, useHardwareBackTo } from "../lib/navigation";
 
 type PendingChangeRequest = { changes: Record<string, { old: string | null; new: string }> } | null;
 
 export default function BillingInfoScreen() {
-  const router = useRouter();
   const [loading, setLoading] = useState(true);
+  // Verification hub: Status is the root. Back pops to it when it is
+  // underneath, otherwise replaces this screen with it, instead of leaving
+  // the app.
+  useHardwareBackTo("/pending-verification");
   const [token, setToken] = useState<string | null>(null);
 
   const [name, setName] = useState<string | null>(null);
@@ -34,6 +40,17 @@ export default function BillingInfoScreen() {
 
   const [upiId, setUpiId] = useState("");
   const originalUpiIdRef = useRef("");
+  // Set once the rider types in the UPI field: from then on a fetch or a poll
+  // never overwrites the field (a 20 s tick used to replace what was being
+  // typed with the pending value). Cleared after a successful save.
+  const editedRef = useRef(false);
+  // Whether the last read saw a UPI change pending: a pending -> none
+  // transition means the admin decided it.
+  const hadPendingRef = useRef(false);
+  // First load failed: show an error with Try again instead of an empty UPI
+  // field that reads as "none on file".
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pendingChangeRequest, setPendingChangeRequest] = useState<PendingChangeRequest>(null);
   // Tracks whether the billing-info fetch has ever succeeded — lets the
@@ -52,10 +69,12 @@ export default function BillingInfoScreen() {
     try {
       const json = await apiFetch<{ success: boolean; request: PendingChangeRequest }>(
         "/delivery-partner/profile-change-request",
-        {},
+        { ...POLL_REQUEST },
         t
       );
       if (seq !== pendingReqSeqRef.current) return;
+      // A failed read changes nothing (banner and field stay as they are).
+      if (!json?.success) return;
       // profile.tsx's identity-field edits (name/email/address) share this
       // same request queue — only surface it here if it actually contains
       // upi_id, otherwise this screen would show a "pending review" banner
@@ -67,7 +86,8 @@ export default function BillingInfoScreen() {
         // otherwise it renders blank (or the stale old value) while "pending
         // review" is displayed right next to it.
         const pendingUpi = json.request.changes.upi_id.new;
-        setUpiId(pendingUpi);
+        hadPendingRef.current = true;
+        if (!editedRef.current) setUpiId(pendingUpi);
         // Also update the "nothing changed" baseline to match — otherwise
         // handleSave's originalUpiIdRef guard still compares against the
         // stale committed DB value, never matches the pending value, and
@@ -76,6 +96,21 @@ export default function BillingInfoScreen() {
         originalUpiIdRef.current = pendingUpi;
       } else {
         setPendingChangeRequest(null);
+        if (hadPendingRef.current) {
+          hadPendingRef.current = false;
+          // Decided (approved or rejected): the field and the "nothing
+          // changed" baseline still held the submitted value, so a rejected
+          // UPI kept showing as if it were current. Reload the real one.
+          try {
+            const info = await fetchBillingInfo(t);
+            if (seq !== pendingReqSeqRef.current) return;
+            originalUpiIdRef.current = info.upiId ?? "";
+            if (!editedRef.current) setUpiId(info.upiId ?? "");
+          } catch {
+            /* the next focus or save re-reads */
+          }
+          Alert.alert("Billing change reviewed", "Your billing change was reviewed. The UPI ID shown is the one now on file.");
+        }
       }
     } catch {
       /* non-fatal — banner just doesn't show */
@@ -87,30 +122,32 @@ export default function BillingInfoScreen() {
   // profile.tsx's identical pattern for identity-field pending requests.
   // Keyed on presence, not the object: each poll sets a fresh object, which
   // tore the interval down and recreated it on every tick.
+  // One request at a time, paused in the background (useSmartPoll).
   const hasPendingChangeRequest = !!pendingChangeRequest;
-  useEffect(() => {
-    if (!hasPendingChangeRequest || !token) return;
-    const interval = setInterval(() => loadPendingChangeRequest(token), 20_000);
-    return () => clearInterval(interval);
-  }, [hasPendingChangeRequest, token]);
+  useSmartPoll(() => (token ? loadPendingChangeRequest(token) : undefined), {
+    intervalMs: 20_000,
+    enabled: hasPendingChangeRequest && !!token,
+  });
 
   const loadBillingInfo = async () => {
     const session = await getSession();
     if (!session?.token) {
-      router.replace("/phone");
+      resetTo("/phone");
       return;
     }
     setToken(session.token);
     try {
       const info = await fetchBillingInfo(session.token);
       infoFetchedRef.current = true;
+      setLoadFailed(false);
       setName(info.name);
       setProfileImageUrl(info.profileImageUrl);
-      setUpiId(info.upiId ?? "");
+      if (!editedRef.current) setUpiId(info.upiId ?? "");
       originalUpiIdRef.current = info.upiId ?? "";
     } catch {
-      /* non-fatal — screen still renders with empty state, self-heals via
-         the useFocusEffect below */
+      // Self-heals via the useFocusEffect below or Try again. Only the first
+      // load shows the error: once real values are on screen they stay.
+      if (!infoFetchedRef.current) setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -172,7 +209,8 @@ export default function BillingInfoScreen() {
     if (!session?.user?.id) return;
     setUploadingImage(true);
     try {
-      const res = await uploadRiderImage(result.assets[0].uri);
+      const picked = result.assets[0];
+      const res = await uploadRiderImage(picked.uri, { width: picked.width, height: picked.height });
       if (!res.ok) {
         Alert.alert("Upload failed", res.error);
         return;
@@ -233,6 +271,10 @@ export default function BillingInfoScreen() {
         Alert.alert("Submitted for review", "Your billing info change has been sent to the admin team for review before it takes effect.");
       }
       originalUpiIdRef.current = trimmed;
+      editedRef.current = false;
+      // This save defines the pending state now (a withdrawal leaves none):
+      // the read below must not report it as an admin decision.
+      hadPendingRef.current = false;
       void loadPendingChangeRequest(token);
     } finally {
       savingRef.current = false;
@@ -251,10 +293,29 @@ export default function BillingInfoScreen() {
     );
   }
 
+  const retryLoad = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await loadBillingInfo();
+    } finally {
+      setRetrying(false);
+    }
+  };
+
   return (
     <SafeAreaView style={styles.safe} edges={["top", "left", "right"]}>
       <Stack.Screen options={{ animation: "fade" }} />
-      <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
+      {/* Padding on both platforms: with edge-to-edge Android no longer
+          resizes the window, so the UPI field stayed under the keyboard. */}
+      <KeyboardAvoidingView style={styles.flex} behavior="padding">
+      <ScrollView
+        contentContainerStyle={styles.scroll}
+        showsVerticalScrollIndicator={false}
+        // The first tap on Save used to only close the keyboard.
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+      >
         <VerificationNavBar active="billing" />
 
         <View style={styles.notice}>
@@ -264,7 +325,7 @@ export default function BillingInfoScreen() {
 
         {pendingChangeRequest && (
           <View style={styles.pendingBanner}>
-            <MaterialCommunityIcons name="clock-outline" size={18} color={Colors.warning} />
+            <MaterialCommunityIcons name="clock-outline" size={18} color={Colors.warningText} />
             <View style={{ flex: 1, marginLeft: Spacing.sm }}>
               <Text style={styles.pendingBannerTitle}>Change pending admin review</Text>
               <Text style={styles.pendingBannerLine}>UPI ID: {pendingChangeRequest.changes.upi_id?.new}</Text>
@@ -272,6 +333,21 @@ export default function BillingInfoScreen() {
           </View>
         )}
 
+        {loadFailed ? (
+          <View style={styles.errorCard} accessibilityRole="alert">
+            <MaterialCommunityIcons name="wifi-alert" size={22} color={Colors.warningText} />
+            <Text style={styles.errorTitle}>Couldn&apos;t load your billing info</Text>
+            <Text style={styles.errorText}>Check your connection and try again.</Text>
+            <TouchableOpacity style={styles.retryButton} onPress={retryLoad} disabled={retrying} activeOpacity={0.85}>
+              {retrying ? (
+                <ActivityIndicator color={Colors.accent} size="small" />
+              ) : (
+                <Text style={styles.retryText}>Try again</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        ) : (
+        <>
         <View style={styles.card}>
           <View style={styles.avatarRow}>
             <TouchableOpacity
@@ -293,12 +369,12 @@ export default function BillingInfoScreen() {
               )}
               {!profileImageUrl && (
                 <View style={styles.camBadge}>
-                  <MaterialCommunityIcons name="camera" size={12} color="#fff" />
+                  <MaterialCommunityIcons name="camera" size={12} color={Colors.accentText} />
                 </View>
               )}
               {!!profileImageUrl && (
                 <View style={styles.lockBadge}>
-                  <MaterialCommunityIcons name="lock" size={11} color="#fff" />
+                  <MaterialCommunityIcons name="lock" size={11} color={Colors.accentText} />
                 </View>
               )}
             </TouchableOpacity>
@@ -319,7 +395,10 @@ export default function BillingInfoScreen() {
           <TextInput
             style={styles.input}
             value={upiId}
-            onChangeText={setUpiId}
+            onChangeText={(t) => {
+              editedRef.current = true;
+              setUpiId(t);
+            }}
             placeholder="e.g. name@bank"
             placeholderTextColor={Colors.textMuted}
             autoCapitalize="none"
@@ -341,13 +420,41 @@ export default function BillingInfoScreen() {
             </>
           )}
         </TouchableOpacity>
+        </>
+        )}
       </ScrollView>
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: Colors.bg },
+  flex: { flex: 1 },
+  errorCard: {
+    alignItems: "center",
+    gap: Spacing.sm,
+    backgroundColor: Colors.card,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    borderRadius: BorderRadius.lg,
+    padding: Spacing.lg,
+  },
+  errorTitle: { color: Colors.text, fontSize: 15, fontWeight: "700", textAlign: "center" },
+  errorText: { color: Colors.textSecondary, fontSize: 13, textAlign: "center" },
+  retryButton: {
+    minHeight: 44,
+    minWidth: 140,
+    paddingHorizontal: Spacing.lg,
+    borderRadius: BorderRadius.md,
+    borderWidth: 1.5,
+    borderColor: Colors.accent,
+    backgroundColor: Colors.card,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: Spacing.xs,
+  },
+  retryText: { color: Colors.accentInk, fontSize: 15, fontWeight: "700" },
   centered: { flex: 1, alignItems: "center", justifyContent: "center" },
   scroll: {
     width: "100%",
@@ -365,12 +472,12 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
     backgroundColor: Colors.accentLight,
     borderWidth: 1,
-    borderColor: Colors.accent + "25",
+    borderColor: Colors.accentBorder,
   },
   noticeText: { flex: 1, color: Colors.accentDark, fontSize: 13, lineHeight: 18 },
-  pendingBanner: { flexDirection: "row", alignItems: "flex-start", backgroundColor: Colors.warningLight, borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: Colors.warning, padding: Spacing.md, marginTop: Spacing.md },
-  pendingBannerTitle: { fontWeight: "700", fontSize: 13, color: Colors.text, marginBottom: 2 },
-  pendingBannerLine: { fontSize: 12, color: Colors.textSecondary },
+  pendingBanner: { flexDirection: "row", alignItems: "flex-start", backgroundColor: Colors.warningLight, borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: Colors.warningBorder, padding: Spacing.md, marginTop: Spacing.md },
+  pendingBannerTitle: { fontWeight: "700", fontSize: 13, color: Colors.warningText, marginBottom: 2 },
+  pendingBannerLine: { fontSize: 12, color: Colors.warningText },
   card: {
     backgroundColor: Colors.card,
     borderWidth: 1,
@@ -458,9 +565,9 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     gap: Spacing.sm,
     marginTop: Spacing.sm,
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.25,
+    shadowOpacity: 0.15,
     shadowRadius: 8,
     elevation: 4,
   },

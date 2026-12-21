@@ -1,9 +1,8 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
   Modal,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -16,45 +15,76 @@ import {
 import * as Haptics from "expo-haptics";
 import { BorderRadius, Colors, Spacing } from "../constants/theme";
 import { VERSION_LABEL } from "../lib/appVersion";
-import { DEV_TOOLS_AVAILABLE, isDevToolsEnabled, setDevToolsEnabled } from "../lib/devTools";
-import { isDevToolsPassword, registerUnlockTap, type UnlockTaps } from "../lib/devToolsRules";
+import {
+  DEV_TOOLS_AVAILABLE,
+  isDevToolsEnabled,
+  loadPasswordLock,
+  passwordLockRemainingMs,
+  setDevToolsEnabled,
+  tryDevToolsPassword,
+} from "../lib/devTools";
+import { registerUnlockTap, type UnlockTaps } from "../lib/devToolsRules";
 
 /**
  * The installed version and build number, e.g. "Near & Now v1.0.0 (build 8)".
  *
- * In a dev client or a preview build, tapping it seven times in a row asks
- * for the developer tools password, and the right one shows the tools
- * (lib/devTools.ts), which start hidden. In a production build it is plain
- * text and tapping does nothing.
+ * Every build, production included: tapping it seven times in a row asks for
+ * the developer tools password, and the right one unlocks the tools on this
+ * phone (lib/devTools.ts), which start hidden. Five wrong passwords in a row
+ * lock the prompt for a minute, also across restarts.
  */
 export default function BuildVersionLabel({ style }: { style?: StyleProp<TextStyle> }) {
   const taps = useRef<UnlockTaps>({ count: 0, lastAt: 0 });
   const [asking, setAsking] = useState(false);
   const [password, setPassword] = useState("");
-  const [wrong, setWrong] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [lockedMs, setLockedMs] = useState(0);
   const label = <Text style={[styles.text, style]}>Near &amp; Now {VERSION_LABEL}</Text>;
 
+  // While the prompt is open: pick up a lock saved before a restart (it may
+  // finish loading after the prompt opened) and count a lock down.
+  useEffect(() => {
+    if (!asking) return;
+    let open = true;
+    const refresh = () => {
+      if (open) setLockedMs(passwordLockRemainingMs());
+    };
+    refresh();
+    void loadPasswordLock().then(refresh);
+    const ticker = setInterval(refresh, 1000);
+    return () => {
+      open = false;
+      clearInterval(ticker);
+    };
+  }, [asking]);
+
   if (!DEV_TOOLS_AVAILABLE) return label;
+
+  const locked = lockedMs > 0;
 
   const onPress = async () => {
     const next = registerUnlockTap(taps.current, Date.now());
     taps.current = { count: next.count, lastAt: next.lastAt };
     if (!next.unlocked || (await isDevToolsEnabled())) return;
     setPassword("");
-    setWrong(false);
+    setError(null);
     setAsking(true);
   };
 
   const close = () => {
     setAsking(false);
     setPassword("");
-    setWrong(false);
+    setError(null);
   };
 
   const submit = async () => {
-    if (!isDevToolsPassword(password)) {
-      setWrong(true);
-      setPassword("");
+    if (locked || !password) return;
+    const result = tryDevToolsPassword(password);
+    // Never keep a typed password around after a try.
+    setPassword("");
+    if (result !== "ok") {
+      setLockedMs(passwordLockRemainingMs());
+      setError(result === "locked" ? "Too many wrong tries." : "Wrong password");
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
       return;
     }
@@ -70,16 +100,18 @@ export default function BuildVersionLabel({ style }: { style?: StyleProp<TextSty
         {label}
       </Pressable>
       <Modal visible={asking} transparent animationType="fade" onRequestClose={close}>
-        <KeyboardAvoidingView style={styles.overlay} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+        {/* Padding on Android too: edge-to-edge no longer resizes for the keyboard. */}
+        <KeyboardAvoidingView style={styles.overlay} behavior="padding">
           <View style={styles.card}>
             <Text style={styles.title}>Developer tools</Text>
             <Text style={styles.body}>Enter the password to turn them on.</Text>
             <TextInput
-              style={[styles.input, wrong && styles.inputWrong]}
+              style={[styles.input, (!!error || locked) && styles.inputWrong]}
               value={password}
+              editable={!locked}
               onChangeText={(t) => {
                 setPassword(t);
-                setWrong(false);
+                if (!locked) setError(null);
               }}
               placeholder="Password"
               placeholderTextColor={Colors.textMuted}
@@ -91,15 +123,19 @@ export default function BuildVersionLabel({ style }: { style?: StyleProp<TextSty
               onSubmitEditing={submit}
               accessibilityLabel="Developer tools password"
             />
-            {wrong ? <Text style={styles.wrongText}>Wrong password</Text> : null}
+            {locked ? (
+              <Text style={styles.wrongText}>Too many wrong tries. Try again in {Math.ceil(lockedMs / 1000)} s.</Text>
+            ) : error && error !== "Too many wrong tries." ? (
+              <Text style={styles.wrongText}>{error}</Text>
+            ) : null}
             <View style={styles.actions}>
               <TouchableOpacity style={styles.cancelBtn} onPress={close} activeOpacity={0.7}>
                 <Text style={styles.cancelText}>Cancel</Text>
               </TouchableOpacity>
               <TouchableOpacity
-                style={[styles.okBtn, !password && styles.okBtnDisabled]}
+                style={[styles.okBtn, (!password || locked) && styles.okBtnDisabled]}
                 onPress={submit}
-                disabled={!password}
+                disabled={!password || locked}
                 activeOpacity={0.8}
               >
                 <Text style={styles.okText}>Unlock</Text>
@@ -116,7 +152,7 @@ const styles = StyleSheet.create({
   text: { color: Colors.textMuted, fontSize: 12, textAlign: "center" },
   overlay: {
     flex: 1,
-    backgroundColor: "rgba(0,0,0,0.5)",
+    backgroundColor: Colors.overlay,
     alignItems: "center",
     justifyContent: "center",
     padding: Spacing.xl,
@@ -138,11 +174,11 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
     paddingHorizontal: Spacing.md,
     color: Colors.text,
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
     fontSize: 15,
   },
   inputWrong: { borderColor: Colors.danger },
-  wrongText: { color: Colors.danger, fontSize: 12 },
+  wrongText: { color: Colors.dangerText, fontSize: 12 },
   actions: { flexDirection: "row", gap: Spacing.sm, marginTop: Spacing.xs },
   cancelBtn: {
     flex: 1,

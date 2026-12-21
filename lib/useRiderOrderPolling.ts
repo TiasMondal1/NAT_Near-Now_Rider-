@@ -1,5 +1,6 @@
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { MutableRefObject } from "react";
+import { createPollRunner, type PollRunner } from "./pollGuard";
 
 /**
  * Active-order poll cadence: online with an order (catches a cancellation or completion quickly), online with
@@ -24,6 +25,18 @@ export interface RiderOrderPollingOptions {
   offersPollRef: MutableRefObject<ReturnType<typeof setInterval> | null>;
 }
 
+export interface RiderOrderPolling {
+  /**
+   * Fetch offers now through the offers poll's guard: if a fetch is already
+   * pending, no second one goes out; the poll asks again once it settles.
+   * For home.tsx's return-to-foreground refresh, which used to send its own
+   * request next to the poll's.
+   */
+  refreshOffers: () => void;
+  /** The same guard for the active order (developer tools' Refresh). */
+  refreshActiveOrder: () => void;
+}
+
 /**
  * The home tab's active-order and offers polling, moved out of
  * app/(tabs)/home.tsx so scripts/check-order-polling.mjs can exercise it.
@@ -41,6 +54,12 @@ export interface RiderOrderPollingOptions {
  * by the profile request right after the token, and the old effect fetched a
  * second time then; going online through the toggle already fetches in
  * handleToggle.
+ *
+ * Each poll keeps at most one request waiting (lib/pollGuard.ts): a tick that
+ * comes while the last fetch is still pending is skipped and run as soon as
+ * it settles. On a slow link the 6 s active-order poll used to stack a new
+ * request every tick behind a 15 s timeout and take the connections the
+ * rider's own taps needed.
  */
 export function useRiderOrderPolling({
   token,
@@ -50,13 +69,41 @@ export function useRiderOrderPolling({
   fetchOffers,
   clearOffers,
   offersPollRef,
-}: RiderOrderPollingOptions): void {
+}: RiderOrderPollingOptions): RiderOrderPolling {
   const hasActiveOrder = !!activeOrder;
+
+  // The runners call the latest fetchers, so a new session's fetcher is used
+  // without re-creating them (and losing what is pending).
+  const fetchActiveRef = useRef(fetchActiveOrder);
+  const fetchOffersRef = useRef(fetchOffers);
+  // Whether each poll is still wanted: a fetch that settles after its poll
+  // stopped must not start a catch-up run.
+  const activeLiveRef = useRef(false);
+  const offersLiveRef = useRef(false);
+  const activeRunnerRef = useRef<PollRunner | null>(null);
+  const offersRunnerRef = useRef<PollRunner | null>(null);
+  useEffect(() => {
+    fetchActiveRef.current = fetchActiveOrder;
+    fetchOffersRef.current = fetchOffers;
+  });
+  const activeRunner = () =>
+    (activeRunnerRef.current ??= createPollRunner({
+      call: () => fetchActiveRef.current(),
+      canCatchUp: () => activeLiveRef.current,
+    }));
+  const offersRunner = () =>
+    (offersRunnerRef.current ??= createPollRunner({
+      call: () => fetchOffersRef.current(),
+      canCatchUp: () => offersLiveRef.current,
+    }));
 
   // One immediate active-order fetch per session.
   useEffect(() => {
     if (!token) return;
-    fetchActiveOrder();
+    fetchActiveRef.current = fetchActiveOrder;
+    // Forced: a new session must not wait for the previous session's request.
+    activeRunner().run(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, fetchActiveOrder]);
 
   // Active orders must always be polled — a simulation or manual dispatch can
@@ -67,11 +114,17 @@ export function useRiderOrderPolling({
   // draining battery/network at the same cadence as an actively-online rider.
   useEffect(() => {
     if (!token) return;
+    activeLiveRef.current = true;
+    const runner = activeRunner();
     const interval = setInterval(
-      fetchActiveOrder,
+      () => runner.run(),
       !isOnline ? ACTIVE_ORDER_POLL_OFFLINE_MS : hasActiveOrder ? ACTIVE_ORDER_POLL_ONLINE_MS : ACTIVE_ORDER_POLL_IDLE_MS
     );
-    return () => clearInterval(interval);
+    return () => {
+      activeLiveRef.current = false;
+      clearInterval(interval);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, isOnline, hasActiveOrder, fetchActiveOrder]);
 
   useEffect(() => {
@@ -95,11 +148,25 @@ export function useRiderOrderPolling({
       return;
     }
 
-    fetchOffers();
-    offersPollRef.current = setInterval(fetchOffers, OFFERS_POLL_MS);
+    fetchOffersRef.current = fetchOffers;
+    offersLiveRef.current = true;
+    const runner = offersRunner();
+    runner.run();
+    offersPollRef.current = setInterval(() => runner.run(), OFFERS_POLL_MS);
 
     return () => {
+      offersLiveRef.current = false;
       if (offersPollRef.current) clearInterval(offersPollRef.current);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, isOnline, hasActiveOrder, fetchOffers, clearOffers, offersPollRef]);
+
+  // Made once: the runners live in refs, so the first render's functions stay
+  // right, and a caller can list them as effect dependencies without
+  // re-subscribing on every render.
+  const [refreshers] = useState<RiderOrderPolling>(() => ({
+    refreshOffers: () => offersRunner().run(),
+    refreshActiveOrder: () => activeRunner().run(),
+  }));
+  return refreshers;
 }

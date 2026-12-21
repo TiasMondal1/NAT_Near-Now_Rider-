@@ -1,5 +1,5 @@
 import { View, Text, TouchableOpacity, StyleSheet } from "react-native";
-import { useRouter } from "expo-router";
+import { router } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Colors, Spacing, BorderRadius } from "../constants/theme";
 
@@ -24,9 +24,28 @@ const TABS: {
  * dead end. Only ever rendered post-signup (never during the initial,
  * not-yet-submitted signup form) — that gate is enforced by each screen's own
  * requireRider/session check, not by this component.
+ *
+ * Status is the hub: from Status a step opens over it (navigate), so back
+ * pops to Status. From a step the tabs use dismissTo: back to the screen when
+ * it is already in the stack, otherwise it replaces this one. Always
+ * replacing (as before) piled up a second Status when a step had been opened
+ * from Status's own button, so back showed Status again.
+ *
+ * `onBeforeNavigate` lets a screen with unsaved work ask first (Documents
+ * with picked files): it gets the move to make and calls it when the rider
+ * agrees.
  */
-export default function VerificationNavBar({ active }: { active: TabKey }) {
-  const router = useRouter();
+export default function VerificationNavBar({
+  active,
+  onBeforeNavigate,
+}: {
+  active: TabKey;
+  onBeforeNavigate?: (go: () => void) => void;
+}) {
+  const open = (route: (typeof TABS)[number]["route"]) => {
+    if (active === "status") router.navigate(route);
+    else router.dismissTo(route);
+  };
   return (
     <View style={styles.bar}>
       {TABS.map((tab) => {
@@ -36,7 +55,9 @@ export default function VerificationNavBar({ active }: { active: TabKey }) {
             key={tab.key}
             style={[styles.tab, isActive && styles.tabActive]}
             onPress={() => {
-              if (!isActive) router.replace(tab.route);
+              if (isActive) return;
+              if (onBeforeNavigate) onBeforeNavigate(() => open(tab.route));
+              else open(tab.route);
             }}
             activeOpacity={0.7}
           >
@@ -45,7 +66,17 @@ export default function VerificationNavBar({ active }: { active: TabKey }) {
               size={16}
               color={isActive ? Colors.accent : Colors.textMuted}
             />
-            <Text style={[styles.tabText, isActive && styles.tabTextActive]}>{tab.label}</Text>
+            {/* Icon above the label and one line that may shrink a little:
+                side by side, "Documents" needed ~82dp in a ~75dp pill on a
+                360dp phone and broke mid-word. */}
+            <Text
+              style={[styles.tabText, isActive && styles.tabTextActive]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.85}
+            >
+              {tab.label}
+            </Text>
           </TouchableOpacity>
         );
       })}
@@ -57,7 +88,7 @@ const styles = StyleSheet.create({
   bar: {
     flexDirection: "row",
     backgroundColor: Colors.surface,
-    borderRadius: BorderRadius.round,
+    borderRadius: BorderRadius.lg + 4,
     borderWidth: 1,
     borderColor: Colors.border,
     padding: 4,
@@ -65,14 +96,17 @@ const styles = StyleSheet.create({
   },
   tab: {
     flex: 1,
-    flexDirection: "row",
+    minWidth: 0,
+    flexDirection: "column",
     alignItems: "center",
     justifyContent: "center",
-    gap: 5,
-    paddingVertical: 8,
-    borderRadius: BorderRadius.round,
+    gap: 2,
+    paddingVertical: 6,
+    paddingHorizontal: 2,
+    borderRadius: BorderRadius.lg,
   },
   tabActive: { backgroundColor: Colors.accentLight },
-  tabText: { fontSize: 12, fontWeight: "600", color: Colors.textMuted },
-  tabTextActive: { color: Colors.accent },
+  // textSecondary, not textMuted: the bar is the sand surface (textMuted is under 4.5:1 there).
+  tabText: { fontSize: 12, fontWeight: "600", color: Colors.textSecondary },
+  tabTextActive: { color: Colors.accentInk },
 });

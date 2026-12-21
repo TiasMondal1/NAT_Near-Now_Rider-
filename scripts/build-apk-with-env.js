@@ -5,7 +5,7 @@
  *
  *   node scripts/build-apk-with-env.js                  -> APK, production
  *   node scripts/build-apk-with-env.js aab              -> AAB for Play, production
- *   node scripts/build-apk-with-env.js --env=preview    -> tester APK with developer tools
+ *   node scripts/build-apk-with-env.js --env=preview    -> tester APK (Sentry environment "preview")
  *
  * Every release is a production build unless --env=preview is passed,
  * whatever EXPO_PUBLIC_ENV the local .env holds (see scripts/release-env.js).
@@ -77,8 +77,9 @@ if (process.env.SENTRY_DISABLE_AUTO_UPLOAD == null) {
 }
 
 // A release is production unless --env=preview: the .env value is for
-// `expo start`, and anything else baked into a release would ship the
-// developer tools (lib/devToolsRules.ts) to real riders.
+// `expo start`, and a release marked "development" would file real riders' crash
+// reports under the wrong environment. (Every build carries the developer
+// tools now, locked per phone: lib/devToolsRules.ts.)
 let releaseEnv;
 try {
   releaseEnv = resolveReleaseEnvironment(process.argv.slice(2));
@@ -92,7 +93,7 @@ if (process.env.EXPO_PUBLIC_ENV && process.env.EXPO_PUBLIC_ENV !== releaseEnv) {
   console.log(`EXPO_PUBLIC_ENV: .env says "${process.env.EXPO_PUBLIC_ENV}"; this release uses "${releaseEnv}".`);
 }
 process.env.EXPO_PUBLIC_ENV = releaseEnv;
-console.log(`Build environment: ${releaseEnv}${releaseEnv === "preview" ? " (developer tools included)" : ""}`);
+console.log(`Build environment: ${releaseEnv}`);
 
 // Refuse to produce a "release" artifact signed with the debug keystore. The
 // gradle plugin (plugins/withReleaseBuild.js) falls back to debug signing when

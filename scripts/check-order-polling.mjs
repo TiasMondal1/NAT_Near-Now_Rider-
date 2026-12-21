@@ -12,18 +12,21 @@
  * stores a FRESH order object (as apiFetch's JSON parse does). That fresh
  * object is what turned the old single effect into a request loop.
  */
+import "./ts-resolve-hooks.mjs";
 import { test, mock, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createElement, useCallback, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
-import {
+
+// Loaded after the resolve hook: the hook imports ./pollGuard without an extension.
+const {
   useRiderOrderPolling,
   ACTIVE_ORDER_POLL_ONLINE_MS,
   ACTIVE_ORDER_POLL_IDLE_MS,
   ACTIVE_ORDER_POLL_OFFLINE_MS,
   OFFERS_POLL_MS,
-} from "../lib/useRiderOrderPolling.ts";
+} = await import("../lib/useRiderOrderPolling.ts");
 
 // The harness renders null, so react-dom only needs these stand-ins.
 const noop = () => {};
@@ -43,8 +46,10 @@ async function settle(rounds = 40) {
 // fails, so a looping effect can't keep the process alive.
 const mounted = new Set();
 
-function mountHarness({ serverOrder = null } = {}) {
-  const server = { order: serverOrder };
+function mountHarness({ serverOrder = null, stall = null } = {}) {
+  // stall: { active?: boolean, offers?: boolean } makes those fetches hang until server.release().
+  const server = { order: serverOrder, waiting: [], release: () => server.waiting.splice(0).forEach((r) => r()) };
+  const hang = () => new Promise((resolve) => server.waiting.push(resolve));
   const log = { active: [], offers: [], cleared: 0 };
   const api = {};
   function Harness() {
@@ -54,17 +59,19 @@ function mountHarness({ serverOrder = null } = {}) {
     const offersPollRef = useRef(null);
     const fetchActiveOrder = useCallback(async () => {
       log.active.push(token);
+      if (stall?.active) await hang();
       await Promise.resolve();
       setActiveOrder(server.order ? { ...server.order } : null);
     }, [token]);
     const fetchOffers = useCallback(async () => {
       log.offers.push(token);
+      if (stall?.offers) await hang();
     }, [token]);
     const clearOffers = useCallback(() => {
       log.cleared++;
     }, []);
-    useRiderOrderPolling({ token, isOnline, activeOrder, fetchActiveOrder, fetchOffers, clearOffers, offersPollRef });
-    Object.assign(api, { setToken, setIsOnline, activeOrder, offersPollRef });
+    const { refreshOffers, refreshActiveOrder } = useRiderOrderPolling({ token, isOnline, activeOrder, fetchActiveOrder, fetchOffers, clearOffers, offersPollRef });
+    Object.assign(api, { setToken, setIsOnline, activeOrder, offersPollRef, refreshOffers, refreshActiveOrder });
     return null;
   }
   const root = createRoot(fakeContainer());
@@ -206,4 +213,85 @@ test("unmount: every interval is cleared", async () => {
   await settle();
   assert.equal(h.log.active.length, active, "no active-order fetch after unmount");
   assert.equal(h.log.offers.length, offers, "no offers fetch after unmount");
+});
+
+test("a stalled active-order fetch is not stacked: ticks while it waits are skipped, then one catch-up run", async () => {
+  const h = mountHarness({ serverOrder: { id: "o1", order_code: "NN1" }, stall: { active: true } });
+  await signIn(h);
+  assert.equal(h.log.active.length, 1, "the first fetch is pending");
+  for (let i = 0; i < 4; i++) {
+    mock.timers.tick(ACTIVE_ORDER_POLL_IDLE_MS);
+    await settle();
+  }
+  assert.equal(h.log.active.length, 1, "no new request while the last one waits");
+  // The answer arrives: the skipped tick runs at once (one request, not four).
+  h.server.release();
+  await settle();
+  assert.equal(h.log.active.length, 2, "one catch-up fetch after the slow answer");
+  h.unmount();
+});
+
+test("a stalled offers fetch is not stacked either", async () => {
+  const h = mountHarness({ stall: { offers: true } });
+  await signIn(h, { online: true });
+  assert.equal(h.log.offers.length, 1);
+  mock.timers.tick(OFFERS_POLL_MS * 3);
+  await settle();
+  assert.equal(h.log.offers.length, 1, "no new offers request while one waits");
+  h.server.release();
+  await settle();
+  assert.equal(h.log.offers.length, 2, "one catch-up offers fetch");
+  h.unmount();
+});
+
+test("refreshOffers (return to the foreground) shares the offers poll's guard: no second request while one waits", async () => {
+  const h = mountHarness({ stall: { offers: true } });
+  await signIn(h, { online: true });
+  assert.equal(h.log.offers.length, 1);
+  h.api.refreshOffers();
+  await settle();
+  assert.equal(h.log.offers.length, 1, "no second offers request next to the pending one");
+  h.server.release();
+  await settle();
+  assert.equal(h.log.offers.length, 2, "asked again once the pending one settled");
+  h.server.release();
+  await settle();
+  h.api.refreshOffers();
+  await settle();
+  assert.equal(h.log.offers.length, 3, "idle: refreshOffers fetches at once");
+  h.server.release();
+  await settle();
+  h.unmount();
+});
+
+test("refreshActiveOrder (developer tools' Refresh) shares the active-order poll's guard", async () => {
+  const h = mountHarness({ stall: { active: true } });
+  await signIn(h, { online: true });
+  assert.equal(h.log.active.length, 1);
+  h.api.refreshActiveOrder();
+  await settle();
+  assert.equal(h.log.active.length, 1, "no second active-order request next to the pending one");
+  h.server.release();
+  await settle();
+  assert.equal(h.log.active.length, 2, "asked again once the pending one settled");
+  h.server.release();
+  await settle();
+  h.api.refreshActiveOrder();
+  await settle();
+  assert.equal(h.log.active.length, 3, "idle: refreshActiveOrder fetches at once");
+  h.server.release();
+  await settle();
+  h.unmount();
+});
+
+test("a fetch that settles after unmount does not start a catch-up run", async () => {
+  const h = mountHarness({ stall: { active: true } });
+  await signIn(h);
+  mock.timers.tick(ACTIVE_ORDER_POLL_IDLE_MS);
+  await settle();
+  const before = h.log.active.length;
+  h.unmount();
+  h.server.release();
+  await settle();
+  assert.equal(h.log.active.length, before, "nothing runs after unmount");
 });

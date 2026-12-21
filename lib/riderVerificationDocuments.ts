@@ -1,4 +1,22 @@
-import { apiFetch, API_BASE, handleUnauthorized } from "../constants/api";
+import {
+  apiFetch,
+  API_BASE,
+  fetchWithTimeout,
+  plainErrorMessage,
+  reportUnauthorized,
+  type RequestOptions,
+} from "../constants/api";
+import { errorCode } from "./requestPolicy";
+
+/**
+ * The multipart document upload's wait. Files are up to 4 MB on mobile data,
+ * so far longer than a JSON request; without any limit a stalled upload kept
+ * its spinner up forever.
+ */
+export const DOCUMENT_UPLOAD_TIMEOUT_MS = 60_000;
+/** The upload got no answer: it may have landed, so the screen re-reads the list. */
+export const DOCUMENT_UPLOAD_UNSURE_MESSAGE =
+  "No answer from Near & Now. Check whether the document shows as uploaded, then try again.";
 
 export const REQUIRED_DOC_KEYS = [
   "aadhaar_front", "aadhaar_back",
@@ -74,10 +92,13 @@ export function formatPickedFileSize(bytes: number | null | undefined): string |
 }
 
 /** Fetch the caller's verification documents, each with a signed URL. */
-export async function fetchVerificationDocuments(token: string): Promise<VerificationDocument[]> {
+export async function fetchVerificationDocuments(
+  token: string,
+  options: RequestOptions = {}
+): Promise<VerificationDocument[]> {
   const json = await apiFetch<{ success: boolean; documents?: VerificationDocument[] }>(
     "/delivery-partner/verification-documents",
-    {},
+    { ...options },
     token
   );
   return json?.documents ?? [];
@@ -96,7 +117,8 @@ export async function saveVerificationDocument(
   fields: { number?: string; file?: PickedDocFile }
 ): Promise<
   | { ok: true; document: VerificationDocument; riderSuspended: boolean }
-  | { ok: false; error: string }
+  // unsure: no answer came, so the document may have been saved after all.
+  | { ok: false; error: string; unsure?: boolean }
 > {
   const form = new FormData();
   if (fields.number) form.append("number", fields.number);
@@ -109,16 +131,23 @@ export async function saveVerificationDocument(
   }
 
   try {
-    const res = await fetch(`${API_BASE}/delivery-partner/verification-documents/${docType}`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-      body: form,
-    });
+    // Never re-sent automatically: the POST replaces this docType, so the
+    // rider's own retry is safe, and the OkHttp plugin blocks silent re-sends.
+    const res = await fetchWithTimeout(
+      `${API_BASE}/delivery-partner/verification-documents/${docType}`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      },
+      DOCUMENT_UPLOAD_TIMEOUT_MS
+    );
     if (res.status === 401) {
       // Raw fetch (multipart) bypasses apiFetch's expiry handling — without
       // this an expired token just reads "Failed to save document" forever.
-      await handleUnauthorized();
-      return { ok: false, error: "Session expired. Please log in again." };
+      // Same re-check as apiFetch: one 401 does not sign the rider out.
+      const body = await res.json().catch(() => null);
+      return { ok: false, error: await reportUnauthorized(token, body) };
     }
     // Vercel answers 413 (not JSON) for a body over 4.5 MB, before the API sees it (R1).
     if (res.status === 413) {
@@ -129,8 +158,9 @@ export async function saveVerificationDocument(
       return { ok: false, error: json?.error || "Failed to save document" };
     }
     return { ok: true, document: json.document, riderSuspended: !!json.riderSuspended };
-  } catch (e: any) {
-    return { ok: false, error: e?.message || "Network error" };
+  } catch (e: unknown) {
+    if (errorCode(e) === "TIMEOUT") return { ok: false, error: DOCUMENT_UPLOAD_UNSURE_MESSAGE, unsure: true };
+    return { ok: false, error: plainErrorMessage(e, "Failed to save document"), unsure: errorCode(e) === "NETWORK" };
   }
 }
 
@@ -153,8 +183,8 @@ export async function deleteVerificationDocument(
       return { ok: false, error: json?.error || "Failed to delete document" };
     }
     return { ok: true, riderSuspended: !!json.riderSuspended };
-  } catch (e: any) {
-    return { ok: false, error: e?.message || e?.error || "Network error" };
+  } catch (e: unknown) {
+    return { ok: false, error: plainErrorMessage(e, "Failed to delete document") };
   }
 }
 

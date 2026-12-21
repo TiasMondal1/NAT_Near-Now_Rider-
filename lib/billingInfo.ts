@@ -1,4 +1,4 @@
-import { apiFetch } from "../constants/api";
+import { apiFetch, plainErrorMessage, type RequestOptions } from "../constants/api";
 
 export type BillingInfo = {
   name: string | null;
@@ -6,10 +6,10 @@ export type BillingInfo = {
   upiId: string | null;
 };
 
-export async function fetchBillingInfo(token: string): Promise<BillingInfo> {
+export async function fetchBillingInfo(token: string, options: RequestOptions = {}): Promise<BillingInfo> {
   const json = await apiFetch<{ success: boolean; billingInfo?: BillingInfo }>(
     "/delivery-partner/billing-info",
-    {},
+    { ...options },
     token
   );
   return json?.billingInfo ?? { name: null, profileImageUrl: null, upiId: null };
@@ -29,7 +29,7 @@ export async function saveBillingInfo(
       return { ok: false, error: json?.error || "Failed to save billing info" };
     }
     return { ok: true, cancelled: !!json.cancelled };
-  } catch (e: any) {
-    return { ok: false, error: e?.error || e?.message || "Network error" };
+  } catch (e: unknown) {
+    return { ok: false, error: plainErrorMessage(e, "Failed to save billing info") };
   }
 }

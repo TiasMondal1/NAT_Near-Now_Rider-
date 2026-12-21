@@ -5,6 +5,9 @@ const withReleaseBuild = require("./plugins/withReleaseBuild");
 const withTabletSupport = require("./plugins/withTabletSupport");
 const withKeepNotificationSound = require("./plugins/withKeepNotificationSound");
 const withoutAudioForegroundServices = require("./plugins/withoutAudioForegroundServices");
+const withOkHttpPing = require("./plugins/withOkHttpPing");
+const withLockScreenAlerts = require("./plugins/withLockScreenAlerts");
+const withLightAppTheme = require("./plugins/withLightAppTheme");
 
 // This app's android/ directory is gitignored (managed workflow — EAS Build
 // runs `expo prebuild` fresh from this config every time), so referencing a
@@ -54,13 +57,20 @@ module.exports = () => {
       version: "1.0.0",
       orientation: "portrait",
       icon: "./assets/images/icon.png",
-      userInterfaceStyle: "dark",
+      // Every screen is light (cream), so system UI follows: Alert dialogs
+      // and pickers were rendering dark over the light app. This covers iOS;
+      // Android needs expo-system-ui for it, so plugins/withLightAppTheme.js
+      // (below) sets the light app theme there instead.
+      userInterfaceStyle: "light",
       newArchEnabled: true,
       splash: {
-        image: "./assets/images/icon.png",
+        // The mark alone (scripts/generate-rider-icons.js) on the icon tile's
+        // own cream, #FBF6EE (sampled; #FEF1DA left the tile's edge showing
+        // as a box). Same cream as Colors.bg, so app/index.tsx carries on
+        // from the splash without a colour change.
+        image: "./assets/images/splash-icon.png",
         resizeMode: "contain",
-        // Matches the logo tile's own cream so the splash reads as one surface.
-        backgroundColor: "#FEF1DA",
+        backgroundColor: "#FBF6EE",
       },
       ios: {
         supportsTablet: false,
@@ -77,9 +87,11 @@ module.exports = () => {
       android: {
         // Adaptive icon: foreground is the logo content on transparent, sized
         // for the 66% safe zone; Android masks it to the launcher shape.
+        // The rider's current mark (n + pin), regenerated from icon.png by
+        // scripts/generate-rider-icons.js; it was still the old scooter art.
         adaptiveIcon: {
           foregroundImage: "./assets/images/adaptive-icon.png",
-          backgroundColor: "#FEF1DA",
+          backgroundColor: "#FBF6EE",
         },
         edgeToEdgeEnabled: true,
         package: "com.nearandnow.rider",
@@ -131,12 +143,22 @@ module.exports = () => {
         ],
         withAbiSplits,
         withReleaseBuild,
+        // Android fetch/XHR: HTTP/1.1 per request, a 35 s ping, and never a
+        // silent second send of a POST (accept offer, mark delivered).
+        withOkHttpPing,
         withTabletSupport,
         // Stops release resource shrinking from emptying the order sound.
         [withKeepNotificationSound, { sounds: ["order_chime"] }],
         // Removes expo-audio's media/microphone foreground services from the
         // manifest (blockedPermissions above only drops the permissions).
         withoutAudioForegroundServices,
+        // The ringing delivery-request alert on the lock screen: full-screen
+        // intent permission, Notifee's unused exact-alarm permission and
+        // foreground service removed, the app itself never over the lock screen.
+        withLockScreenAlerts,
+        // Light AppTheme parent, so a phone in dark mode does not get dark
+        // Alert dialogs and pickers over the cream app.
+        withLightAppTheme,
         [
           "expo-location",
           {
@@ -156,9 +178,10 @@ module.exports = () => {
           {
             // Android status-bar icons are alpha-only: a full-colour logo
             // renders as a white square. This is a white-on-transparent
-            // silhouette generated from the logo (assets/notification-icon.png).
+            // silhouette of the n + pin mark (scripts/generate-rider-icons.js).
             icon: "./assets/notification-icon.png",
-            color: "#000000",
+            // Brand saffron (Colors.accent) behind the glyph in the shade.
+            color: "#E85D0F",
             defaultChannel: "orders_v2",
             // Keep the name "order_chime": phones that already have the
             // orders_v2 channel point at the sound by that name, so a file

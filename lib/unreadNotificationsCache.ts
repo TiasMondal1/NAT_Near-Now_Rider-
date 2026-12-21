@@ -1,4 +1,4 @@
-import { apiFetch } from "../constants/api";
+import { apiFetch, POLL_REQUEST } from "../constants/api";
 
 export type UnreadNotification = {
   id: string;
@@ -32,7 +32,8 @@ export async function fetchUnreadNotificationsShared(token: string): Promise<Unr
   if (cached && cached.token === token && now - cached.ts < TTL_MS) return cached.data;
   if (inFlight && inFlight.token === token) return inFlight.promise;
 
-  const promise = apiFetch<UnreadNotification[]>("/delivery-partner/notifications?unreadOnly=true", {}, token)
+  // Polled by two pollers: bounded 12 s wait, slow-link mode, no second wait after a timeout.
+  const promise = apiFetch<UnreadNotification[]>("/delivery-partner/notifications?unreadOnly=true", { ...POLL_REQUEST }, token)
     .then((data) => {
       const list = Array.isArray(data) ? data : [];
       cached = { token, data: list, ts: Date.now() };

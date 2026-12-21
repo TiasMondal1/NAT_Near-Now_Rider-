@@ -1,5 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
+import { PICK_MARKER_KEY } from "./lib/photoRules";
 
 const SESSION_KEY = "nearandnow_delivery_session";
 const TOKEN_KEY = "nearandnow_rider_token";
@@ -45,6 +46,28 @@ let _cache: UserSession | null | undefined = undefined;
 let _lastReadFailed = false;
 export function lastSessionReadFailed(): boolean {
   return _lastReadFailed;
+}
+
+// Set when getSession() dropped a session past its 30 days, so the splash can
+// tell the rider why they are on the login screen (ported from the shopkeeper).
+let _expiredOnLoad = false;
+
+/** True once after getSession() dropped an expired session; then false. */
+export function takeExpiredOnLoad(): boolean {
+  const expired = _expiredOnLoad;
+  _expiredOnLoad = false;
+  return expired;
+}
+
+/**
+ * The active session's token without touching storage: a string when signed
+ * in, null when signed out, undefined when the session has not been read yet
+ * (or the last read failed). constants/api.ts uses it to tell a 401 for the
+ * current login from a late one for a previous login.
+ */
+export function peekSessionToken(): string | null | undefined {
+  if (_cache === undefined) return undefined;
+  return _cache?.token ?? null;
 }
 
 export async function getSession(): Promise<UserSession | null> {
@@ -155,6 +178,7 @@ export async function getSession(): Promise<UserSession | null> {
 
     if (session.expiresAt && Date.now() > session.expiresAt) {
       await clearSession();
+      _expiredOnLoad = true;
       return null;
     }
     if (!supabaseReadFailed) _cache = session;
@@ -173,6 +197,7 @@ export async function saveSession(session: Omit<UserSession, "expiresAt"> & { ex
     expiresAt: session.expiresAt ?? Date.now() + SESSION_TTL_MS,
   };
   _cache = withExpiry;
+  _expiredOnLoad = false;
   // The auth token is the one field that lets someone impersonate this rider —
   // keep it in SecureStore (Android Keystore / iOS Keychain), not plain
   // AsyncStorage, which is trivially readable via filesystem access on a
@@ -210,5 +235,8 @@ export async function clearSession() {
     // Caught like the two above: clearSession() runs inside getSession(),
     // the 401 handler and logout, none of which should reject over it.
     AsyncStorage.removeItem(SESSION_KEY).catch(() => {}),
+    // A cut-off photo pick belongs to this rider: the next one to sign in
+    // must not be sent to Documents or handed the photo.
+    AsyncStorage.removeItem(PICK_MARKER_KEY).catch(() => {}),
   ]);
 }

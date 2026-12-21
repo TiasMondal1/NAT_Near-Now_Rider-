@@ -1,13 +1,14 @@
 /**
- * Developer tools — testing aids for dev clients and "preview" builds.
+ * Developer tools — testing and support aids.
  *
- * `DEV_TOOLS_AVAILABLE` is false in every other release (production
- * included), and everything here returns early without it, so a production
- * build has no entry point and no demo data.
- *
- * Where a build has them they start hidden. Tapping the build number seven
- * times (components/BuildVersionLabel.tsx, on Profile and on the login
- * screen) shows them; the switch on the tools screen hides them again.
+ * Every build carries them, production included (lib/devToolsRules.ts
+ * DEV_TOOLS_IN_BUILD), and they start hidden on every phone. Tapping the
+ * build number seven times (components/BuildVersionLabel.tsx, on Profile and
+ * on the login screen) asks for the password, and the right one unlocks them
+ * on this phone; the switch on the tools screen locks them again. Anything a
+ * rider could reach (screens by deep link, the demo login, demo orders) checks
+ * the per-phone flag (isDevToolsEnabled / devToolsUnlockedNow), never only
+ * the build flag.
  *
  *  - Functional checks: lib/diagnostics.ts.
  *  - Demo order: a pretend delivery (lib/demoDelivery.ts) that the real
@@ -19,15 +20,15 @@
  *    bypassed on the server.
  */
 import { useEffect, useState } from "react";
-import { Platform } from "react-native";
+import { AppState, Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Constants from "expo-constants";
 import * as Location from "expo-location";
 import * as SecureStore from "expo-secure-store";
 import { apiFetch, setApiInterceptor } from "../constants/api";
-import { APP_ENV } from "../constants/config";
 import { getSession, type UserSession } from "../session";
-import { devToolsAvailable } from "./devToolsRules";
+import { createDevToolsFlag, createPasswordGuard, DEV_TOOLS_IN_BUILD } from "./devToolsRules";
+import { logEvent } from "./diagnosticsLog";
 import {
   createDemoDelivery,
   handleDemoRequest,
@@ -39,66 +40,87 @@ import {
 import { DEMO_QR_IMAGE } from "./demoQrImage";
 import { ensureOrdersChannel, ORDERS_CHANNEL_ID, ORDER_CHIME_SOUND } from "./orderAlertChannel";
 
-/** Dev client or EXPO_PUBLIC_ENV=preview only — see lib/devToolsRules.ts. */
-export const DEV_TOOLS_AVAILABLE: boolean = devToolsAvailable(APP_ENV, typeof __DEV__ !== "undefined" && __DEV__);
+/** Compiled into this build (always true now; see lib/devToolsRules.ts). Not the same as unlocked. */
+export const DEV_TOOLS_AVAILABLE: boolean = DEV_TOOLS_IN_BUILD;
 
 // expo-notifications is unsupported in Expo Go (SDK 53+); same conditional
-// require as app/_layout.tsx.
+// require as app/_layout.tsx, which loads it anyway, so this costs nothing.
 export const IS_EXPO_GO = Constants.executionEnvironment === "storeClient";
 let Notifications: typeof import("expo-notifications") | null = null;
 if (DEV_TOOLS_AVAILABLE && !IS_EXPO_GO) {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   Notifications = require("expo-notifications");
 }
-/** expo-notifications for the tools and checks; null in Expo Go and in production builds. */
+/** expo-notifications for the tools and checks; null in Expo Go. */
 export const DevNotifications = Notifications;
 
-// ─── Shown or hidden ─────────────────────────────────────────────────────────
+// ─── Unlocked on this phone ──────────────────────────────────────────────────
 
-const ENABLED_KEY = "dev_tools_enabled_v1";
-let enabledMem: boolean | null = null;
-const enabledListeners = new Set<(v: boolean) => void>();
+const flag = createDevToolsFlag(AsyncStorage);
 
-export async function isDevToolsEnabled(): Promise<boolean> {
-  if (!DEV_TOOLS_AVAILABLE) return false;
-  if (enabledMem != null) return enabledMem;
-  try {
-    enabledMem = (await AsyncStorage.getItem(ENABLED_KEY)) === "1";
-  } catch {
-    enabledMem = false;
-  }
-  return enabledMem;
+/** Unlocked on this phone? One storage read per run, then memory. */
+export function isDevToolsEnabled(): Promise<boolean> {
+  return flag.isEnabled();
+}
+
+/**
+ * Synchronous answer for code that cannot wait (the demo order's request
+ * interceptor). False until the flag has been read once; app/_layout.tsx
+ * reads it at start-up.
+ */
+export function devToolsUnlockedNow(): boolean {
+  return flag.unlockedNow();
+}
+
+export function onDevToolsEnabledChange(listener: (v: boolean) => void): () => void {
+  return flag.onChange(listener);
 }
 
 export async function setDevToolsEnabled(v: boolean): Promise<void> {
-  if (!DEV_TOOLS_AVAILABLE) return;
-  enabledMem = v;
-  // Hiding the tools must not leave a pretend order on Home.
-  if (!v) removeDemoDelivery();
-  enabledListeners.forEach((l) => l(v));
-  try {
-    await AsyncStorage.setItem(ENABLED_KEY, v ? "1" : "0");
-  } catch {
-    // The in-memory flag still applies for this run.
-  }
+  logEvent("action", v ? "developer tools unlocked" : "developer tools locked");
+  await flag.set(v);
 }
 
-/** Whether the tools are currently shown. Always false in a production build. */
+// Locking the tools must not leave a pretend order on Home, or a scheduled
+// demo alert that rings after the phone is handed back.
+flag.onChange((v) => {
+  if (!v) removeDemoDelivery();
+});
+
+/** Whether the tools are unlocked on this phone; follows the switch live. */
 export function useDevToolsEnabled(): boolean {
-  const [enabled, setEnabled] = useState(false);
+  const [enabled, setEnabled] = useState(() => flag.unlockedNow());
   useEffect(() => {
-    if (!DEV_TOOLS_AVAILABLE) return;
     let active = true;
-    void isDevToolsEnabled().then((v) => {
+    void flag.isEnabled().then((v) => {
       if (active) setEnabled(v);
     });
-    enabledListeners.add(setEnabled);
+    const off = flag.onChange(setEnabled);
     return () => {
       active = false;
-      enabledListeners.delete(setEnabled);
+      off();
     };
   }, []);
   return enabled;
+}
+
+// ─── Password ────────────────────────────────────────────────────────────────
+
+/**
+ * The unlock prompt's wrong-try count and lock (lib/devToolsRules.ts): 5
+ * wrong in a row lock it for 60 s, and closing the app does not reset that.
+ * Loaded when this module loads, well before 7 taps are done.
+ */
+const passwordGuard = createPasswordGuard(AsyncStorage);
+void passwordGuard.load();
+
+export const loadPasswordLock = (): Promise<void> => passwordGuard.load();
+export const passwordLockRemainingMs = (): number => passwordGuard.remainingMs();
+export function tryDevToolsPassword(input: string): "ok" | "wrong" | "locked" {
+  const result = passwordGuard.attempt(input);
+  // The result only, never what was typed.
+  if (result !== "ok") logEvent("action", `developer tools password ${result}`);
+  return result;
 }
 
 // ─── Saved demo login ────────────────────────────────────────────────────────
@@ -106,7 +128,7 @@ export function useDevToolsEnabled(): boolean {
 const DEMO_SESSION_KEY = "dev_demo_session_v1";
 
 export async function saveDemoSession(session: UserSession): Promise<void> {
-  if (!DEV_TOOLS_AVAILABLE) return;
+  if (!(await isDevToolsEnabled())) return;
   // The Realtime bridge tokens are left out: the refresh token is single-use
   // and rotates while the app runs, so a saved copy would be stale (and the
   // pair would not fit in one SecureStore entry). After a demo login the app
@@ -116,7 +138,7 @@ export async function saveDemoSession(session: UserSession): Promise<void> {
 }
 
 export async function loadDemoSession(): Promise<UserSession | null> {
-  if (!DEV_TOOLS_AVAILABLE) return null;
+  if (!(await isDevToolsEnabled())) return null;
   try {
     const raw = await SecureStore.getItemAsync(DEMO_SESSION_KEY);
     if (!raw) return null;
@@ -137,6 +159,7 @@ export async function clearDemoSession(): Promise<void> {
 
 type Scheduled = { ok: true; id: string } | { ok: false; reason: string };
 
+/** `seconds` 0 shows it straight away, on the same channel. */
 async function scheduleLocalNotification(
   title: string,
   body: string,
@@ -152,11 +175,14 @@ async function scheduleLocalNotification(
     if (Platform.OS === "android") await ensureOrdersChannel(Notifications);
     const id = await Notifications.scheduleNotificationAsync({
       content: { title, body, sound: ORDER_CHIME_SOUND, data },
-      trigger: {
-        type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
-        seconds: Math.max(1, Math.round(seconds)),
-        channelId: ORDERS_CHANNEL_ID,
-      },
+      trigger:
+        seconds <= 0
+          ? { channelId: ORDERS_CHANNEL_ID }
+          : {
+              type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
+              seconds: Math.max(1, Math.round(seconds)),
+              channelId: ORDERS_CHANNEL_ID,
+            },
     });
     return { ok: true, id };
   } catch (e: any) {
@@ -166,7 +192,8 @@ async function scheduleLocalNotification(
 
 /** A local notification on the order-alert channel, with the order chime. */
 export async function sendTestNotification(delaySeconds = 5): Promise<{ ok: true } | { ok: false; reason: string }> {
-  if (!DEV_TOOLS_AVAILABLE) return { ok: false, reason: "Not available in this build." };
+  if (!(await isDevToolsEnabled())) return { ok: false, reason: "Developer tools are locked." };
+  logEvent("action", "test notification");
   const res = await scheduleLocalNotification(
     "Test notification",
     "If you can see and hear this, order alerts work on this phone.",
@@ -180,17 +207,30 @@ export async function sendTestNotification(delaySeconds = 5): Promise<{ ok: true
 
 /** Delay between tapping "Simulate" and the offer arriving. */
 export const DEMO_ORDER_DELAY_MS = 10_000;
+/**
+ * The scheduled notification is only the back-up for an app that is not
+ * running when the offer is due: it is due this long after the offer, and
+ * cancelled when the app is alive to show the offer itself (mirrors the
+ * shopkeeper fix c24f847, where Android 14 delayed scheduled alerts).
+ */
+const DEMO_BACKUP_ALERT_MS = 3_000;
 
 let demo: DemoDelivery | null = null;
 let demoTimer: ReturnType<typeof setTimeout> | null = null;
 let demoNotificationId: string | null = null;
 let interceptorInstalled = false;
-const demoListeners = new Set<() => void>();
+/**
+ * "demo": the demo order changed; only an intercepted demo request answers.
+ * "refresh": the tools' Refresh, which sends real requests, so Home routes it
+ * through its polls' guards instead of fetching next to a pending poll.
+ */
+export type OrderListsChange = "demo" | "refresh";
+const demoListeners = new Set<(change: OrderListsChange) => void>();
 
-function emitDemoOrdersChanged(): void {
+function emitDemoOrdersChanged(change: OrderListsChange = "demo"): void {
   demoListeners.forEach((listener) => {
     try {
-      listener();
+      listener(change);
     } catch {
       // A screen's refresh failing is not the tools' problem.
     }
@@ -199,11 +239,11 @@ function emitDemoOrdersChanged(): void {
 
 /**
  * Called whenever the demo order appears in, or leaves, the offers or the
- * active orders. Home listens so it refetches at once: a demo order has no
- * Realtime row to announce it. Never fires in a production build.
+ * active orders, and by the developer tools' "Refresh orders". Home listens
+ * so it refetches at once: a demo order has no Realtime row to announce it.
+ * Subscribing is free; it fires only from the unlocked tools.
  */
-export function onDemoOrdersChanged(listener: () => void): () => void {
-  if (!DEV_TOOLS_AVAILABLE) return () => {};
+export function onDemoOrdersChanged(listener: (change: OrderListsChange) => void): () => void {
   demoListeners.add(listener);
   return () => {
     demoListeners.delete(listener);
@@ -214,6 +254,12 @@ export function getDemoDelivery(): DemoDelivery | null {
   return demo;
 }
 
+/** Developer tools "Refresh orders": Home refetches its offers and active order now. */
+export function refreshOrderListsNow(): void {
+  if (!devToolsUnlockedNow()) return;
+  emitDemoOrdersChanged("refresh");
+}
+
 function installInterceptor(): void {
   if (interceptorInstalled) return;
   interceptorInstalled = true;
@@ -222,14 +268,15 @@ function installInterceptor(): void {
       if (!isDemoRequest(req.path)) return undefined;
       const before = demo?.stage;
       try {
-        return handleDemoRequest(demo, req, Date.now());
+        // Locked: a demo id gets the "gone" answer and never the network.
+        return handleDemoRequest(devToolsUnlockedNow() ? demo : null, req, Date.now());
       } finally {
         // Accepted, taken or delivered: the lists on Home just changed. Off
         // the request's own call stack, so the caller finishes first.
-        if (demo?.stage !== before) setTimeout(emitDemoOrdersChanged, 0);
+        if (demo?.stage !== before) setTimeout(() => emitDemoOrdersChanged("demo"), 0);
       }
     },
-    transform: (req, data) => transformDemoResponse(demo, req, data, Date.now()),
+    transform: (req, data) => transformDemoResponse(devToolsUnlockedNow() ? demo : null, req, data, Date.now()),
   });
 }
 
@@ -252,15 +299,57 @@ function removeDemoDelivery(): void {
 }
 
 /**
+ * The offer is due: alert the way a real offer push does. The notification
+ * goes up now on the order channel (a real push's system notification; in the
+ * foreground its sound is muted by app/_layout.tsx and its arrival tells Home
+ * to fetch), and Home is told to refetch, so the offer shows and the in-app
+ * ring (lib/orderRing.ts) takes over exactly as for a real order. With the
+ * app in the background Home's hand-off (lib/useOfferRingHandoff.ts) raises
+ * the ringing lock-screen alert for it instead, and removes this banner once
+ * that is on screen, the same as for a real request's push.
+ */
+function demoOfferDue(created: DemoDelivery): void {
+  demoTimer = null;
+  if (demo !== created || !devToolsUnlockedNow()) return;
+  if (demoNotificationId && Notifications) {
+    void Notifications.cancelScheduledNotificationAsync(demoNotificationId).catch(() => {});
+  }
+  demoNotificationId = null;
+  logEvent("order", `demo offer due (${AppState.currentState})`);
+  void scheduleLocalNotification(
+    "New order request",
+    `Demo order #${created.orderCode} · ${created.stops.length} stores`,
+    0,
+    { type: "new_order_offer", demo: true }
+  );
+  emitDemoOrdersChanged();
+}
+
+let demoStarting: Promise<{ ok: true; notification: string | null } | { ok: false; reason: string }> | null = null;
+
+/**
  * Raise a pretend order. The offer appears on Home after `delayMs` (the rider
  * has to be online to see offers) together with a real local notification,
- * so leaving the app or locking the phone tests the alert too.
+ * so leaving the app or locking the phone tests the alert too. A second call
+ * while one is starting gets the same answer (double tap).
  */
-export async function startDemoDelivery(
+export function startDemoDelivery(
   scenario: DemoScenario,
   delayMs: number = DEMO_ORDER_DELAY_MS
 ): Promise<{ ok: true; notification: string | null } | { ok: false; reason: string }> {
-  if (!DEV_TOOLS_AVAILABLE) return { ok: false, reason: "Developer tools are not part of this build." };
+  if (!demoStarting) {
+    demoStarting = startDemoDeliveryOnce(scenario, delayMs).finally(() => {
+      demoStarting = null;
+    });
+  }
+  return demoStarting;
+}
+
+async function startDemoDeliveryOnce(
+  scenario: DemoScenario,
+  delayMs: number
+): Promise<{ ok: true; notification: string | null } | { ok: false; reason: string }> {
+  if (!(await isDevToolsEnabled())) return { ok: false, reason: "Developer tools are locked." };
   const session = await getSession();
   if (!session?.token || session.needsSignupCompletion) return { ok: false, reason: "Log in first." };
 
@@ -288,24 +377,27 @@ export async function startDemoDelivery(
     // No fix: the demo uses a default location.
   }
 
+  // Locked while the checks above were waiting.
+  if (!devToolsUnlockedNow()) return { ok: false, reason: "Developer tools are locked." };
+
   const created = createDemoDelivery({ now: Date.now(), delayMs, scenario, near, qrImageUrl: DEMO_QR_IMAGE });
   demo = created;
   installInterceptor();
-  demoTimer = setTimeout(() => {
-    demoTimer = null;
-    emitDemoOrdersChanged();
-  }, delayMs + 50);
+  logEvent("order", `demo order started (${scenario})`);
+  demoTimer = setTimeout(() => demoOfferDue(created), delayMs + 50);
 
+  // Back-up only: for an app that is not running when the offer is due.
   const scheduled = await scheduleLocalNotification(
     "New order request",
     `Demo order #${created.orderCode} · ${created.stops.length} stores`,
-    delayMs / 1000,
+    (delayMs + DEMO_BACKUP_ALERT_MS) / 1000,
     { type: "new_order_offer", demo: true }
   );
-  // Cancelled or replaced while the notification was being scheduled.
-  if (demo !== created) {
+  // Cancelled, replaced, locked or already shown while it was being scheduled.
+  if (demo !== created || !demoTimer) {
     if (scheduled.ok && Notifications) void Notifications.cancelScheduledNotificationAsync(scheduled.id).catch(() => {});
-    return { ok: false, reason: "The demo order was cancelled." };
+    if (demo !== created) return { ok: false, reason: "The demo order was cancelled." };
+    return { ok: true, notification: null };
   }
   demoNotificationId = scheduled.ok ? scheduled.id : null;
   return { ok: true, notification: scheduled.ok ? null : scheduled.reason };
@@ -317,6 +409,7 @@ export async function startDemoDelivery(
  * was cancelled" path runs on its next refresh.
  */
 export function cancelDemoDelivery(): void {
+  logEvent("order", "demo order cancelled");
   stopDemoTimers();
   if (!demo) return;
   if (demo.stage === "accepted") demo.stage = "cancelled";

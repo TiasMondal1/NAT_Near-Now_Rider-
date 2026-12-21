@@ -13,7 +13,7 @@ import {
   Image,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { Stack, useRouter, useLocalSearchParams, useFocusEffect } from "expo-router";
+import { Stack, useLocalSearchParams, useFocusEffect, useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Colors, Spacing, BorderRadius, MAX_CONTENT_WIDTH } from "../constants/theme";
@@ -25,6 +25,16 @@ import type { VehicleType } from "../lib/riderVerificationDocuments";
 import { peekRiderVerification } from "../lib/riderVerificationCache";
 import { uploadRiderImage } from "../lib/storage";
 import VerificationNavBar from "../components/VerificationNavBar";
+import { resetTo, useHardwareBack, useHardwareBackTo } from "../lib/navigation";
+import { SEND_OTP_TIMEOUT_MS, sendOtpErrorMessage } from "../lib/otpVerify";
+import {
+  classifySignupFailure,
+  draftHasContent,
+  needsPhoneReverify,
+  SIGNUP_REVERIFY_COPY,
+  type SignupFailure,
+} from "../lib/signupRules";
+import { discardSignupDraft, readSignupDraft, saveSignupDraft } from "../lib/signupDraft";
 
 const VEHICLE_OPTIONS: { value: VehicleType; label: string; icon: string }[] = [
   { value: "cycle", label: "Cycle", icon: "bike" },
@@ -34,7 +44,6 @@ const VEHICLE_OPTIONS: { value: VehicleType; label: string; icon: string }[] = [
 ];
 
 export default function SignupScreen() {
-  const router = useRouter();
   const { phone: phoneParam, signupTicket } = useLocalSearchParams<{ phone: string; signupTicket?: string }>();
 
   // Reached via direct navigation (the verification nav bar, or the back
@@ -78,6 +87,49 @@ export default function SignupScreen() {
   // attach the photo to, so the actual upload is deferred until handleSignup
   // succeeds and a real user id exists (see there for the upload call).
   const [pendingImageUri, setPendingImageUri] = useState<string | null>(null);
+  const pendingImageSizeRef = useRef<{ width?: number; height?: number } | undefined>(undefined);
+
+  const router = useRouter();
+  // Set when a submit must not be repeated (lib/signupRules.ts): no answer,
+  // a server error, an expired phone check or "already registered". The
+  // form then offers "Verify phone again" instead of Complete Signup.
+  const [reverify, setReverify] = useState<Exclude<SignupFailure, "rejected"> | null>(null);
+  const [sendingCode, setSendingCode] = useState(false);
+
+  // The half-filled form is kept on the phone (lib/signupDraft.ts), so a
+  // re-verification or Android closing the app during the photo pick does
+  // not lose it. Not written before the saved one has been read back.
+  const [draftChecked, setDraftChecked] = useState(false);
+  const draftDoneRef = useRef(false);
+  useEffect(() => {
+    if (!phoneParam) return;
+    let alive = true;
+    void readSignupDraft(String(phoneParam)).then((draft) => {
+      if (!alive) return;
+      if (draft) {
+        setName((v) => v || draft.name);
+        setEmail((v) => v || draft.email);
+        setAddress((v) => v || draft.address);
+        if (draft.vehicleType && VEHICLE_OPTIONS.some((o) => o.value === draft.vehicleType)) {
+          setVehicleType((v) => v ?? (draft.vehicleType as VehicleType));
+        }
+      }
+      setDraftChecked(true);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [phoneParam]);
+  useEffect(() => {
+    if (viewOnly || !phoneParam || !draftChecked || draftDoneRef.current) return;
+    const values = { name, email, address, vehicleType };
+    if (!draftHasContent(values)) return;
+    // Debounced: one write per pause in typing.
+    const t = setTimeout(() => {
+      if (!draftDoneRef.current) void saveSignupDraft({ phone: String(phoneParam), ...values });
+    }, 500);
+    return () => clearTimeout(t);
+  }, [viewOnly, phoneParam, draftChecked, name, email, address, vehicleType]);
 
   const fetchProfile = useCallback(async () => {
     const session = await getSession();
@@ -181,12 +233,15 @@ export default function SignupScreen() {
     });
     if (result.canceled || !result.assets[0]) return;
     const uri = result.assets[0].uri;
+    // Lets the upload shrink the photo in one pass (lib/preparePhoto.ts).
+    const size = { width: result.assets[0].width, height: result.assets[0].height };
 
     if (!viewOnly) {
       // Fresh, pre-signup form — no account exists yet to upload against.
       // Just preview it locally; handleSignup uploads it for real once
       // signup succeeds and a real user id exists.
       setPendingImageUri(uri);
+      pendingImageSizeRef.current = size;
       setProfileImageUrl(uri);
       return;
     }
@@ -196,7 +251,7 @@ export default function SignupScreen() {
     if (!session?.token || !session?.user?.id) return;
     setUploadingImage(true);
     try {
-      const res = await uploadRiderImage(uri);
+      const res = await uploadRiderImage(uri, size);
       if (!res.ok) {
         Alert.alert("Upload failed", res.error);
         return;
@@ -222,9 +277,29 @@ export default function SignupScreen() {
   // on the same device would receive this rider's order offers/status
   // pushes until it happened to get overwritten. Same guard profile.tsx
   // already has; this screen and pending-verification.tsx were missed.
-  const handleGoBack = async () => {
-    await logout();
+  //
+  // This logs out, so it asks first and says so: it was labelled "Go back"
+  // and wiped the form and the OTP login with no word.
+  const handleGoBack = () => {
+    if (submittingRef.current) return;
+    Alert.alert(
+      "Use a different number?",
+      "Your details will be cleared and you'll need a new OTP.",
+      [
+        { text: "Stay here", style: "cancel" },
+        { text: "Use a different number", style: "destructive", onPress: () => void logout() },
+      ]
+    );
   };
+
+  // Android back. Read-only (reached from the verification nav bar): go to
+  // Status, the hub, instead of leaving the app. Fresh form: the same
+  // question as the link above, instead of exiting with everything typed.
+  useHardwareBackTo("/pending-verification", viewOnly);
+  useHardwareBack(() => {
+    handleGoBack();
+    return true;
+  }, !viewOnly);
 
   const handleLogout = () => {
     Alert.alert("Logout", "Are you sure you want to logout?", [
@@ -239,8 +314,12 @@ export default function SignupScreen() {
     ]);
   };
 
+  // Synchronous double-tap guard: `loading` only disables the button after a
+  // re-render, so two quick taps could POST signup twice.
+  const submittingRef = useRef(false);
   const handleSignup = async () => {
-    if (!isValid || !vehicleType) return;
+    if (!isValid || !vehicleType || submittingRef.current || reverify) return;
+    submittingRef.current = true;
     setLoading(true);
     try {
       const session = await getSession();
@@ -273,6 +352,8 @@ export default function SignupScreen() {
         Alert.alert("Signup Failed", res.error || "Could not complete registration. Please try again.");
         return;
       }
+      draftDoneRef.current = true;
+      void discardSignupDraft();
 
       await saveSession({
         token: res.token,
@@ -297,7 +378,7 @@ export default function SignupScreen() {
       if (pendingImageUri) {
         (async () => {
           try {
-            const uploadRes = await uploadRiderImage(pendingImageUri);
+            const uploadRes = await uploadRiderImage(pendingImageUri, pendingImageSizeRef.current);
             if (!uploadRes.ok) return;
             await apiFetch(
               "/delivery-partner/photo-urls",
@@ -310,9 +391,24 @@ export default function SignupScreen() {
         })();
       }
 
-      // New riders must upload docs next (Aadhaar / PAN / vehicle).
-      router.replace(await resolveAuthenticatedRoute(res.token));
+      // New riders must upload docs next (Aadhaar / PAN / vehicle). resetTo:
+      // the signup form leaves history, so back on Documents never shows it.
+      // The account exists by now: a failed lookup must not read as a failed
+      // signup (the catch below would offer to verify the phone again).
+      let route: Awaited<ReturnType<typeof resolveAuthenticatedRoute>> = "/documents";
+      try {
+        route = await resolveAuthenticatedRoute(res.token);
+      } catch {
+        // Documents is where a new rider goes next anyway.
+      }
+      resetTo(route);
     } catch (err: unknown) {
+      const failure = classifySignupFailure(err);
+      if (needsPhoneReverify(failure)) {
+        // Never offer the same submit again after an unknown outcome.
+        setReverify(failure);
+        return;
+      }
       const error = err as { error?: string; message?: string; status?: number };
       const details = error?.error || error?.message || "Something went wrong.";
       Alert.alert(
@@ -320,7 +416,38 @@ export default function SignupScreen() {
         `${details}${error?.status ? `\n\nStatus: ${error.status}` : ""}`
       );
     } finally {
+      submittingRef.current = false;
       setLoading(false);
+    }
+  };
+
+  /**
+   * Send a new code and open the OTP screen. If the first signup did go
+   * through, otp.tsx's registration check signs the rider in; otherwise it
+   * comes back here with a new ticket and the draft fills the form again.
+   */
+  const verifyPhoneAgain = async () => {
+    if (sendingCode || !normalizedPhone) return;
+    setSendingCode(true);
+    try {
+      await saveSignupDraft({ phone: normalizedPhone, name, email, address, vehicleType });
+      const res = await apiFetch<{ success: boolean }>("/api/auth/send-otp", {
+        method: "POST",
+        body: { phone: normalizedPhone },
+        // Never re-sent on its own (SMS cost, rate limit): one longer wait.
+        timeoutMs: SEND_OTP_TIMEOUT_MS,
+        retries: 0,
+      });
+      if (!res.success) {
+        Alert.alert("Couldn't send the code", "Unable to send OTP right now. Please try again.");
+        return;
+      }
+      // Pushed over this screen: back on the OTP screen returns here.
+      router.push({ pathname: "/otp", params: { phone: normalizedPhone, flow: "new" } });
+    } catch (err: unknown) {
+      Alert.alert("Couldn't send the code", sendOtpErrorMessage(err));
+    } finally {
+      setSendingCode(false);
     }
   };
 
@@ -329,10 +456,11 @@ export default function SignupScreen() {
       <Stack.Screen options={{ animation: "fade" }} />
       <KeyboardAvoidingView
         style={styles.flex}
-        // Android already resizes via AndroidManifest's
-        // windowSoftInputMode="adjustResize" — stacking "height" behavior on
-        // top of that double-shrinks the content on Android.
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        // Padding on Android too: with edge-to-edge (SDK 54) the window is no
+        // longer resized for the keyboard, so the Address field stayed under
+        // the keys. The padding is the keyboard's measured overlap, so it is 0
+        // on a phone that still resizes.
+        behavior="padding"
         keyboardVerticalOffset={Platform.OS === "ios" ? 8 : 0}
       >
         <ScrollView
@@ -365,11 +493,11 @@ export default function SignupScreen() {
                 )}
                 {viewOnly && profileImageUrl ? (
                   <View style={styles.lockBadge}>
-                    <MaterialCommunityIcons name="lock" size={11} color="#fff" />
+                    <MaterialCommunityIcons name="lock" size={11} color={Colors.accentText} />
                   </View>
                 ) : (
                   <View style={styles.camBadge}>
-                    <MaterialCommunityIcons name="camera" size={12} color="#fff" />
+                    <MaterialCommunityIcons name="camera" size={12} color={Colors.accentText} />
                   </View>
                 )}
               </TouchableOpacity>
@@ -500,7 +628,32 @@ export default function SignupScreen() {
               </>
             )}
 
-            {!viewOnly && (
+            {!viewOnly && reverify && (
+              <View style={styles.reverifyCard} accessibilityRole="alert">
+                <View style={styles.reverifyHeader}>
+                  <MaterialCommunityIcons name="alert-circle-outline" size={20} color={Colors.warningText} />
+                  <Text style={styles.reverifyTitle}>{SIGNUP_REVERIFY_COPY[reverify].title}</Text>
+                </View>
+                <Text style={styles.reverifyText}>{SIGNUP_REVERIFY_COPY[reverify].message}</Text>
+                <TouchableOpacity
+                  style={[styles.button, styles.reverifyButton, sendingCode && styles.buttonDisabled]}
+                  onPress={verifyPhoneAgain}
+                  disabled={sendingCode}
+                  activeOpacity={0.8}
+                >
+                  {sendingCode ? (
+                    <ActivityIndicator color={Colors.accentText} />
+                  ) : (
+                    <View style={styles.buttonInner}>
+                      <MaterialCommunityIcons name="cellphone-message" size={20} color={Colors.accentText} />
+                      <Text style={styles.buttonText}>Verify phone again</Text>
+                    </View>
+                  )}
+                </TouchableOpacity>
+              </View>
+            )}
+
+            {!viewOnly && !reverify && (
             <TouchableOpacity
               style={[styles.button, (!isValid || !isEmailValid) && styles.buttonDisabled]}
               onPress={handleSignup}
@@ -520,7 +673,7 @@ export default function SignupScreen() {
 
             {!viewOnly && (
               <TouchableOpacity style={styles.backRow} onPress={handleGoBack} disabled={loading}>
-                <Text style={styles.backText}>Go back</Text>
+                <Text style={styles.backText}>Use a different number</Text>
               </TouchableOpacity>
             )}
 
@@ -556,7 +709,19 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing.sm,
     marginBottom: Spacing.md,
   },
-  retryBannerText: { color: Colors.accent, fontSize: 13, fontWeight: "600" },
+  retryBannerText: { color: Colors.accentInk, fontSize: 13, fontWeight: "600" },
+  reverifyCard: {
+    backgroundColor: Colors.warningLight,
+    borderWidth: 1,
+    borderColor: Colors.warningBorder,
+    borderRadius: BorderRadius.lg,
+    padding: Spacing.md,
+    marginTop: Spacing.md,
+  },
+  reverifyHeader: { flexDirection: "row", alignItems: "center", gap: Spacing.sm },
+  reverifyTitle: { flex: 1, color: Colors.text, fontSize: 15, fontWeight: "700" },
+  reverifyText: { color: Colors.textSecondary, fontSize: 13, lineHeight: 19, marginTop: Spacing.xs },
+  reverifyButton: { marginTop: Spacing.md },
   avatarSection: { alignItems: "center", marginTop: Spacing.md, marginBottom: Spacing.md },
   avatarTouch: { position: "relative" },
   avatar: {
@@ -617,7 +782,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.5,
   },
   input: {
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
     borderWidth: 1,
     borderColor: Colors.border,
     borderRadius: BorderRadius.md,
@@ -642,7 +807,7 @@ const styles = StyleSheet.create({
     gap: Spacing.md,
     backgroundColor: Colors.accentLight,
     borderWidth: 1,
-    borderColor: Colors.accent + "30",
+    borderColor: Colors.accentBorder,
     borderRadius: BorderRadius.lg,
     padding: Spacing.md,
     marginBottom: Spacing.md,
@@ -653,7 +818,7 @@ const styles = StyleSheet.create({
     borderRadius: 21,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
   },
   nextStepCopy: { flex: 1 },
   nextStepTitle: { color: Colors.accentDark, fontSize: 14, fontWeight: "700" },
@@ -665,9 +830,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     marginTop: Spacing.lg,
-    shadowColor: Colors.accent,
+    shadowColor: "#000",
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
+    shadowOpacity: 0.15,
     shadowRadius: 12,
     elevation: 6,
   },
@@ -676,7 +841,7 @@ const styles = StyleSheet.create({
   buttonText: { color: Colors.accentText, fontSize: 16, fontWeight: "700" },
   inputError: { borderColor: Colors.danger, borderWidth: 1.5 },
   inputReadOnly: { backgroundColor: Colors.surfaceLight, color: Colors.textSecondary },
-  errorHint: { color: Colors.danger, fontSize: 12, marginTop: 4, marginLeft: 2 },
+  errorHint: { color: Colors.dangerText, fontSize: 12, marginTop: 4, marginLeft: 2 },
   vehicleGrid: { flexDirection: "row", flexWrap: "wrap", gap: Spacing.sm, marginTop: Spacing.sm },
   vehicleOption: {
     flexBasis: "47%",
@@ -685,7 +850,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Colors.border,
     borderRadius: BorderRadius.md,
-    backgroundColor: Colors.bg,
+    backgroundColor: Colors.card,
     alignItems: "center",
     justifyContent: "center",
     gap: 5,
@@ -709,5 +874,5 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
     backgroundColor: Colors.dangerLight,
   },
-  logoutText: { color: Colors.danger, fontSize: 15, fontWeight: "600" },
+  logoutText: { color: Colors.dangerText, fontSize: 15, fontWeight: "600" },
 });
