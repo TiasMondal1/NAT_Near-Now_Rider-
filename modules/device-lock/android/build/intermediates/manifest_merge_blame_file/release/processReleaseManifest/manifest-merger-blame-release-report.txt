@@ -1,0 +1,40 @@
+1<?xml version="1.0" encoding="utf-8"?>
+2<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+3    package="com.nearandnow.devicelock" >
+4
+5    <uses-sdk android:minSdkVersion="24" />
+6
+7    <application>
+7-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:2:3-21:17
+8
+9        <!--
+10      Delivery-request card shown over the lock screen (lib/offerRingAlert.ts
+11      fullScreenAction). Its own task (empty taskAffinity, singleInstance) so
+12      launching or closing it never brings the app itself forward behind the
+13      lock screen. It shows only the request line the lock-screen
+14      notification already shows; opening the request asks for the unlock
+15      first. Same activity as the shopkeeper app's (5e9b11a).
+16        -->
+17        <activity
+17-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:11:5-20:72
+18            android:name="com.nearandnow.devicelock.OrderAlertActivity"
+18-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:12:7-66
+19            android:excludeFromRecents="true"
+19-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:14:7-40
+20            android:exported="false"
+20-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:13:7-31
+21            android:launchMode="singleInstance"
+21-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:15:7-42
+22            android:screenOrientation="portrait"
+22-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:19:7-43
+23            android:showWhenLocked="true"
+23-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:17:7-36
+24            android:taskAffinity=""
+24-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:16:7-30
+25            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+25-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:20:7-69
+26            android:turnScreenOn="true" />
+26-->D:\near-now\NAT_Near-Now_Rider-\modules\device-lock\android\src\main\AndroidManifest.xml:18:7-34
+27    </application>
+28
+29</manifest>
