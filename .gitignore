@@ -60,3 +60,6 @@ google-services.json
 google-service-account.json
 # Editor / agent scratch config
 .clock/
+# Gradle output of the local native modules
+modules/*/android/build/
+modules/*/android/.gradle/
